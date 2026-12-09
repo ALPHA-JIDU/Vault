@@ -1,17 +1,20 @@
-import React, { useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  KeyRound,
-  Lock,
-  ShieldCheck,
-  Trash2,
-  Upload,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { motion } from 'motion/react';
+import { AlertTriangle, Delete, Lock, Upload } from 'lucide-react';
 import { ConfirmDialog } from './ConfirmDialog';
-import { FieldWrapper, inputBaseClass, SecretInput } from './FormPrimitives';
-import { PWAInstallButton } from './PWAInstallButton';
-import { evaluatePasswordStrength, VaultCryptoError } from '../lib/crypto';
+import { FieldWrapper, SecretInput } from './FormPrimitives';
+import { LoadingSpinner } from './LoadingSpinner';
+import { RecordModal } from './RecordModal';
+import { VaultCryptoError } from '../lib/crypto';
 import { parseAndDecryptBackupFile } from '../lib/export-import';
+import {
+  clearExpiredLockout,
+  formatCooldownRemaining,
+  getLockoutState,
+  MAX_ATTEMPTS_BEFORE_COOLDOWN,
+  recordFailedPinAttempt,
+  resetLockoutState,
+} from '../lib/lockout';
 import type { VaultStateSnapshot } from '../lib/types';
 import { cn } from '../lib/utils';
 
@@ -24,6 +27,9 @@ interface VaultLockScreenProps {
   onWipeVault: () => Promise<void>;
 }
 
+const PIN_LENGTH = 6;
+const RESET_HOLD_MS = 5000;
+
 export function VaultLockScreen({
   mode,
   legacyRecordCount,
@@ -32,69 +38,222 @@ export function VaultLockScreen({
   onRestoreBackup,
   onWipeVault,
 }: VaultLockScreenProps) {
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [seedDemoData, setSeedDemoData] = useState(true);
+  const [pin, setPin] = useState('');
+  const [setupStep, setSetupStep] = useState<'create' | 'confirm'>('create');
+  const [firstPin, setFirstPin] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [shakeKey, setShakeKey] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [busyMessage, setBusyMessage] = useState('Unlocking...');
 
-  const [restoreMode, setRestoreMode] = useState(false);
+  // Phone-style lockout restrictions
+  const [failedAttempts, setFailedAttempts] = useState<number>(() => getLockoutState().failedAttempts);
+  const [lockedUntil, setLockedUntil] = useState<number | null>(() => getLockoutState().lockedUntil);
+  const [remainingMs, setRemainingMs] = useState<number>(() => {
+    const until = getLockoutState().lockedUntil;
+    return until ? Math.max(0, until - Date.now()) : 0;
+  });
+
+  const [restoreOpen, setRestoreOpen] = useState(false);
   const [backupFileText, setBackupFileText] = useState<string | null>(null);
-  const [backupFileName, setBackupFileName] = useState<string>('');
+  const [backupFileName, setBackupFileName] = useState('');
   const [backupPassword, setBackupPassword] = useState('');
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoreBusy, setRestoreBusy] = useState(false);
   const [confirmWipeOpen, setConfirmWipeOpen] = useState(false);
+  const [isHoldingLock, setIsHoldingLock] = useState(false);
+  const [resetHoldProgress, setResetHoldProgress] = useState(0);
+  const holdRafRef = useRef<number | null>(null);
+  const holdStartRef = useRef<number>(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const strength = evaluatePasswordStrength(password);
+  const isLockedOut = mode === 'unlock' && lockedUntil !== null && remainingMs > 0;
 
-  const handleSetupSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-
-    if (password.length < 6) {
-      setError('Master password must be at least 6 characters.');
-      return;
+  const cancelLockHold = useCallback(() => {
+    if (holdRafRef.current !== null) {
+      window.cancelAnimationFrame(holdRafRef.current);
+      holdRafRef.current = null;
     }
-    if (password !== confirmPassword) {
-      setError('Passwords do not match.');
-      return;
-    }
+    setIsHoldingLock(false);
+    setResetHoldProgress(0);
+  }, []);
 
-    setBusy(true);
-    try {
-      await onCreateVault(password, seedDemoData);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Could not initialize encrypted vault.'
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
+  const startLockHold = useCallback(() => {
+    if (mode !== 'unlock' || busy || restoreOpen || confirmWipeOpen) return;
+    cancelLockHold();
+    setIsHoldingLock(true);
+    holdStartRef.current = performance.now();
 
-  const handleUnlockSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
+    const tick = (now: number) => {
+      const elapsed = now - holdStartRef.current;
+      const progress = Math.min(1, elapsed / RESET_HOLD_MS);
+      setResetHoldProgress(progress);
 
-    if (!password) {
-      setError('Enter your Master Password to unlock.');
-      return;
-    }
-
-    setBusy(true);
-    try {
-      await onUnlockVault(password);
-      setPassword('');
-    } catch (err) {
-      if (err instanceof VaultCryptoError) {
-        setError(err.message);
-      } else {
-        setError('Unable to decrypt vault. Verify your password.');
+      if (progress >= 1) {
+        holdRafRef.current = null;
+        setIsHoldingLock(false);
+        setResetHoldProgress(0);
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate(40);
+        }
+        setConfirmWipeOpen(true);
+        return;
       }
-    } finally {
-      setBusy(false);
+
+      holdRafRef.current = window.requestAnimationFrame(tick);
+    };
+
+    holdRafRef.current = window.requestAnimationFrame(tick);
+  }, [mode, busy, restoreOpen, confirmWipeOpen, cancelLockHold]);
+
+  useEffect(() => {
+    return () => cancelLockHold();
+  }, [cancelLockHold]);
+
+  useEffect(() => {
+    if (mode !== 'unlock' || busy || restoreOpen || confirmWipeOpen) {
+      cancelLockHold();
     }
-  };
+  }, [mode, busy, restoreOpen, confirmWipeOpen, cancelLockHold]);
+
+  // Countdown tick while locked out
+  useEffect(() => {
+    if (!lockedUntil) {
+      setRemainingMs(0);
+      return;
+    }
+
+    const updateCountdown = () => {
+      const diff = lockedUntil - Date.now();
+      if (diff <= 0) {
+        const refreshed = clearExpiredLockout();
+        setLockedUntil(refreshed.lockedUntil);
+        setRemainingMs(0);
+        setError(null);
+      } else {
+        setRemainingMs(diff);
+      }
+    };
+
+    updateCountdown();
+    const interval = window.setInterval(updateCountdown, 250);
+    return () => window.clearInterval(interval);
+  }, [lockedUntil]);
+
+  const triggerError = useCallback((msg: string) => {
+    setError(msg);
+    setPin('');
+    setShakeKey((k) => k + 1);
+  }, []);
+
+  const submitPin = useCallback(
+    async (enteredPin: string) => {
+      if (busy || isLockedOut) return;
+      setError(null);
+
+      if (mode === 'setup') {
+        if (setupStep === 'create') {
+          setFirstPin(enteredPin);
+          setPin('');
+          setSetupStep('confirm');
+          return;
+        }
+        if (enteredPin !== firstPin) {
+          setSetupStep('create');
+          setFirstPin('');
+          triggerError('PINs did not match');
+          return;
+        }
+
+        setBusy(true);
+        setBusyMessage('Encrypting vault...');
+        try {
+          await onCreateVault(enteredPin, true);
+          resetLockoutState();
+        } catch (err) {
+          triggerError(err instanceof Error ? err.message : 'Could not create vault.');
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
+
+      setBusy(true);
+      setBusyMessage('Unlocking...');
+      try {
+        await onUnlockVault(enteredPin);
+        resetLockoutState();
+        setFailedAttempts(0);
+        setLockedUntil(null);
+        setPin('');
+      } catch (err) {
+        if (err instanceof VaultCryptoError) {
+          const updated = recordFailedPinAttempt();
+          setFailedAttempts(updated.failedAttempts);
+          setLockedUntil(updated.lockedUntil);
+          if (updated.lockedUntil) {
+            setRemainingMs(Math.max(0, updated.lockedUntil - Date.now()));
+            triggerError('Too many wrong attempts');
+          } else {
+            const left = Math.max(1, MAX_ATTEMPTS_BEFORE_COOLDOWN - updated.failedAttempts);
+            triggerError(`Incorrect PIN · ${left} ${left === 1 ? 'try' : 'tries'} left`);
+          }
+        } else {
+          triggerError('Unable to decrypt vault.');
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [
+      busy,
+      isLockedOut,
+      mode,
+      setupStep,
+      firstPin,
+      onCreateVault,
+      onUnlockVault,
+      triggerError,
+    ]
+  );
+
+  const handleDigitPress = useCallback(
+    (digit: string) => {
+      if (busy || isLockedOut || restoreOpen || confirmWipeOpen) return;
+      setError(null);
+      setPin((prev) => {
+        if (prev.length >= PIN_LENGTH) return prev;
+        const next = prev + digit;
+        if (next.length === PIN_LENGTH) {
+          window.setTimeout(() => {
+            void submitPin(next);
+          }, 80);
+        }
+        return next;
+      });
+    },
+    [busy, isLockedOut, restoreOpen, confirmWipeOpen, submitPin]
+  );
+
+  const handleBackspace = useCallback(() => {
+    if (busy || isLockedOut || restoreOpen || confirmWipeOpen) return;
+    setError(null);
+    setPin((prev) => prev.slice(0, -1));
+  }, [busy, isLockedOut, restoreOpen, confirmWipeOpen]);
+
+  // Hardware keyboard support
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (restoreOpen || confirmWipeOpen || isLockedOut) return;
+      if (/^[0-9]$/.test(event.key)) {
+        handleDigitPress(event.key);
+      } else if (event.key === 'Backspace') {
+        handleBackspace();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [handleDigitPress, handleBackspace, restoreOpen, confirmWipeOpen, isLockedOut]);
 
   const handleBackupFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -103,326 +262,345 @@ export function VaultLockScreen({
       const text = await file.text();
       setBackupFileText(text);
       setBackupFileName(file.name);
-      setError(null);
+      setRestoreError(null);
     } catch {
-      setError('Could not read selected backup file.');
+      setRestoreError('Could not read selected backup file.');
     }
   };
 
   const handleRestoreSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    setRestoreError(null);
 
     if (!backupFileText) {
-      setError('Choose a .vault backup file first.');
+      setRestoreError('Choose a .vault backup file first.');
       return;
     }
     if (!backupPassword) {
-      setError('Enter the backup file password.');
+      setRestoreError('Enter the backup PIN or passphrase.');
       return;
     }
 
-    setBusy(true);
+    setRestoreBusy(true);
     try {
       const decrypted = await parseAndDecryptBackupFile(backupFileText, backupPassword);
       await onRestoreBackup(decrypted, backupPassword);
+      resetLockoutState();
+      setRestoreOpen(false);
     } catch (err) {
       if (err instanceof VaultCryptoError) {
-        setError(err.message);
+        setRestoreError(err.message);
       } else {
-        setError('Failed to decrypt backup file.');
+        setRestoreError('Failed to decrypt backup file.');
       }
     } finally {
-      setBusy(false);
+      setRestoreBusy(false);
     }
   };
 
+  const heading =
+    mode === 'setup'
+      ? setupStep === 'create'
+        ? 'Create Pin'
+        : 'Confirm Pin'
+      : 'Pin Unlock';
+
+  const keypadRows = [
+    ['1', '2', '3'],
+    ['4', '5', '6'],
+    ['7', '8', '9'],
+  ];
+
   return (
-    <div className="flex min-h-screen flex-col justify-between bg-zinc-50 px-4 py-8 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
-      <div className="mx-auto flex w-full max-w-md items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
-            <ShieldCheck className="h-4 w-4" />
-          </span>
-          <span className="font-display text-base font-semibold tracking-tight">
-            Personal Digital Vault
-          </span>
-        </div>
-        <PWAInstallButton compact />
-      </div>
-
-      <main className="mx-auto my-8 w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-6 sm:p-8 dark:border-zinc-800 dark:bg-zinc-900">
-        {restoreMode ? (
-          <form onSubmit={handleRestoreSubmit} className="space-y-5">
-            <div>
-              <h1 className="font-display text-xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
-                Restore Encrypted Backup
-              </h1>
-              <p className="mt-1.5 text-sm text-zinc-600 dark:text-zinc-400">
-                Import a <code className="font-mono text-xs">.vault</code> file and decrypt it
-                with its backup password.
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".vault,application/json"
-                onChange={handleBackupFileSelected}
-                className="hidden"
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="flex h-11 w-full items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-300 bg-zinc-50 px-4 text-sm font-medium text-zinc-700 hover:border-zinc-400 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:bg-zinc-800"
-              >
-                <Upload className="h-4 w-4" />
-                <span className="truncate">
-                  {backupFileName ? backupFileName : 'Select .vault backup file'}
-                </span>
-              </button>
-            </div>
-
-            <FieldWrapper label="Backup Password" htmlFor="restorePassword" required>
-              <SecretInput
-                id="restorePassword"
-                value={backupPassword}
-                onChange={(e) => setBackupPassword(e.target.value)}
-                placeholder="Enter backup passphrase"
-                autoComplete="current-password"
-              />
-            </FieldWrapper>
-
-            {error && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
-              >
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>{error}</span>
-              </div>
-            )}
-
-            <div className="flex flex-col gap-2.5 pt-1">
-              <button
-                type="submit"
-                disabled={busy}
-                className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
-              >
-                {busy ? 'Decrypting backup...' : 'Decrypt & Restore Vault'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setRestoreMode(false);
-                  setError(null);
-                }}
-                className="inline-flex h-10 w-full items-center justify-center rounded-lg border border-zinc-200 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-              >
-                Back
-              </button>
-            </div>
-          </form>
-        ) : mode === 'setup' ? (
-          <form onSubmit={handleSetupSubmit} className="space-y-5">
-            <div>
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-200 bg-zinc-50 text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100">
-                <KeyRound className="h-5 w-5" />
-              </div>
-              <h1 className="font-display mt-4 text-xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
-                Create Master Password
-              </h1>
-              <p className="mt-1.5 text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">
-                Your vault is encrypted locally using AES-256-GCM and stored inside private
-                browser storage hidden from device file managers.
-              </p>
-            </div>
-
-            {legacyRecordCount > 0 && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs leading-relaxed text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
-                Found <strong className="font-semibold">{legacyRecordCount}</strong> existing
-                records in LocalStorage. Setting a Master Password will encrypt and migrate
-                them automatically, then remove plaintext copies.
-              </div>
-            )}
-
-            <div className="space-y-4">
-              <FieldWrapper label="Master Password" htmlFor="setupPassword" required>
-                <SecretInput
-                  id="setupPassword"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="At least 8 characters recommended"
-                  autoComplete="new-password"
-                />
-                {password && (
-                  <div className="mt-2 space-y-1">
-                    <div className="grid grid-cols-4 gap-1.5">
-                      {[1, 2, 3, 4].map((step) => (
-                        <span
-                          key={step}
-                          className={cn(
-                            'h-1.5 rounded-full transition-colors',
-                            strength.score >= step
-                              ? strength.score <= 1
-                                ? 'bg-red-500'
-                                : strength.score === 2
-                                  ? 'bg-amber-500'
-                                  : 'bg-emerald-600'
-                              : 'bg-zinc-200 dark:bg-zinc-800'
-                          )}
-                        />
-                      ))}
-                    </div>
-                    <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                      Strength: {strength.label}
-                    </p>
-                  </div>
-                )}
-              </FieldWrapper>
-
-              <FieldWrapper label="Confirm Master Password" htmlFor="setupConfirm" required>
-                <SecretInput
-                  id="setupConfirm"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Re-enter Master Password"
-                  autoComplete="new-password"
-                />
-              </FieldWrapper>
-
-              {legacyRecordCount === 0 && (
-                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-zinc-200 bg-zinc-50/70 p-3 text-xs text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-300">
-                  <input
-                    type="checkbox"
-                    checked={seedDemoData}
-                    onChange={(e) => setSeedDemoData(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+    <div className="vault-ambient-bg flex min-h-screen flex-col items-center justify-center px-4 py-8 text-zinc-900 dark:text-zinc-100">
+      <motion.main
+        initial={{ opacity: 0, y: 14 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+        className="flex w-full max-w-sm flex-col items-center"
+      >
+        <div className="flex items-center justify-center gap-2.5">
+          <h1 className="font-display text-3xl font-medium tracking-tight text-zinc-900 dark:text-white">
+            {heading}
+          </h1>
+          {mode === 'unlock' && (
+            <button
+              type="button"
+              disabled={busy}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore if pointer capture is unsupported
+                }
+                startLockHold();
+              }}
+              onPointerUp={cancelLockHold}
+              onPointerCancel={cancelLockHold}
+              onLostPointerCapture={cancelLockHold}
+              onContextMenu={(e) => e.preventDefault()}
+              aria-label="Vault lock"
+              className="relative inline-flex h-9 w-9 touch-none select-none items-center justify-center rounded-full text-zinc-700 transition-transform duration-150 active:scale-95 disabled:opacity-50 dark:text-violet-300"
+            >
+              {isHoldingLock && (
+                <svg
+                  className="pointer-events-none absolute inset-0 h-9 w-9 -rotate-90"
+                  viewBox="0 0 36 36"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="18"
+                    cy="18"
+                    r="15"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeOpacity="0.2"
+                    strokeWidth="2.25"
                   />
-                  <span>
-                    Pre-fill with fictional sample records (41 entries) to test the vault right
-                    away. You can clear or reset them anytime in Settings.
-                  </span>
-                </label>
+                  <circle
+                    cx="18"
+                    cy="18"
+                    r="15"
+                    fill="none"
+                    stroke="#ef4444"
+                    strokeWidth="2.25"
+                    strokeLinecap="round"
+                    strokeDasharray={2 * Math.PI * 15}
+                    strokeDashoffset={2 * Math.PI * 15 * (1 - resetHoldProgress)}
+                  />
+                </svg>
               )}
-            </div>
-
-            {error && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
-              >
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>{error}</span>
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={busy}
-              className="inline-flex h-11 w-full items-center justify-center rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
-            >
-              {busy ? 'Encrypting & creating vault...' : 'Create Encrypted Vault'}
-            </button>
-
-            <div className="border-t border-zinc-200 pt-4 text-center dark:border-zinc-800">
-              <button
-                type="button"
-                onClick={() => {
-                  setRestoreMode(true);
-                  setError(null);
-                }}
-                className="text-xs font-medium text-zinc-600 hover:text-zinc-900 hover:underline dark:text-zinc-400 dark:hover:text-zinc-100"
-              >
-                Have an encrypted .vault backup? Restore it here
-              </button>
-            </div>
-          </form>
-        ) : (
-          <form onSubmit={handleUnlockSubmit} className="space-y-5">
-            <div>
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-200 bg-zinc-50 text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100">
-                <Lock className="h-5 w-5" />
-              </div>
-              <h1 className="font-display mt-4 text-xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
-                Unlock Personal Vault
-              </h1>
-              <p className="mt-1.5 text-sm text-zinc-600 dark:text-zinc-400">
-                Enter your Master Password to decrypt your offline vault in memory.
-              </p>
-            </div>
-
-            <FieldWrapper label="Master Password" htmlFor="unlockPassword" required>
-              <SecretInput
-                id="unlockPassword"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter Master Password"
-                autoComplete="current-password"
-                autoFocus
-                className={inputBaseClass}
+              <Lock
+                className={cn(
+                  'h-5 w-5 transition-colors duration-150',
+                  isHoldingLock ? 'text-red-500 dark:text-red-400' : 'text-zinc-700 dark:text-violet-300'
+                )}
               />
-            </FieldWrapper>
+            </button>
+          )}
+        </div>
 
-            {error && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+        {mode === 'setup' && legacyRecordCount > 0 && (
+          <div className="mt-3 rounded-xl border border-amber-300/60 bg-amber-50 px-3 py-1.5 text-center text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/40 dark:text-amber-200">
+            Migrating {legacyRecordCount} records
+          </div>
+        )}
+
+        {/* 6 Rounded Square PIN Boxes */}
+        <motion.div
+          key={shakeKey}
+          animate={
+            shakeKey > 0
+              ? { x: [0, -10, 10, -8, 8, -4, 4, 0] }
+              : { x: 0 }
+          }
+          transition={{ duration: 0.35 }}
+          className="mt-7 flex w-full max-w-[320px] items-center justify-center gap-1.5 sm:gap-2.5"
+          aria-label="6-digit PIN entry display"
+        >
+          {Array.from({ length: PIN_LENGTH }).map((_, index) => {
+            const filled = index < pin.length;
+            const active = index === pin.length && !busy && !isLockedOut;
+            return (
+              <motion.div
+                key={index}
+                animate={filled ? { scale: [1, 1.08, 1] } : { scale: 1 }}
+                transition={{ duration: 0.14 }}
+                className={cn(
+                  'flex h-12 flex-1 max-w-[48px] items-center justify-center rounded-2xl border transition-colors duration-150 sm:h-14',
+                  isLockedOut
+                    ? 'border-red-400/35 bg-red-950/20'
+                    : filled
+                      ? 'border-violet-500 bg-violet-600/15 dark:border-violet-400/70 dark:bg-[#1E1635]'
+                      : active
+                        ? 'border-violet-400/60 bg-white/70 dark:border-violet-400/45 dark:bg-[#141024]'
+                        : 'border-zinc-300 bg-white/50 dark:border-violet-400/20 dark:bg-[#120E20]'
+                )}
               >
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>{error}</span>
-              </div>
-            )}
+                {filled && (
+                  <motion.span
+                    initial={{ scale: 0, opacity: 0 }}
+                    animate={{ scale: 1, opacity: 1 }}
+                    transition={{ duration: 0.12 }}
+                    className="h-2.5 w-2.5 rounded-full bg-violet-600 dark:bg-violet-300"
+                  />
+                )}
+              </motion.div>
+            );
+          })}
+        </motion.div>
 
+        {/* Feedback / Lockout Countdown / Loading Spinner */}
+        <div className="mt-4 flex min-h-[28px] items-center justify-center">
+          {busy ? (
+            <LoadingSpinner size="sm" label={busyMessage} />
+          ) : isLockedOut ? (
+            <div
+              role="alert"
+              className="inline-flex items-center gap-2 rounded-full border border-red-400/30 bg-red-500/10 px-3.5 py-1 text-xs font-medium text-red-500 dark:text-red-300"
+            >
+              <Lock className="h-3.5 w-3.5 shrink-0" />
+              <span className="font-mono tabular-nums">
+                Locked · Try again in {formatCooldownRemaining(remainingMs)}
+              </span>
+            </div>
+          ) : error ? (
+            <p role="alert" className="text-xs font-medium text-red-500 dark:text-red-400">
+              {error}
+            </p>
+          ) : failedAttempts > 0 && mode === 'unlock' ? (
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              {Math.max(1, MAX_ATTEMPTS_BEFORE_COOLDOWN - failedAttempts)} attempts left before timer
+            </p>
+          ) : null}
+        </div>
+
+        {/* Action Pill Buttons */}
+        <div className="mt-5 flex w-full max-w-[270px] flex-col gap-3">
+          {mode === 'setup' && setupStep === 'confirm' && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setSetupStep('create');
+                setFirstPin('');
+                setPin('');
+                setError(null);
+              }}
+              className="h-12 w-full rounded-full border border-zinc-200 bg-white/80 text-sm font-medium text-zinc-800 transition-transform duration-100 hover:bg-white active:scale-[0.98] disabled:opacity-50 dark:border-violet-400/15 dark:bg-[#18132B] dark:text-zinc-100 dark:hover:bg-[#211A3A]"
+            >
+              Start Over
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setRestoreError(null);
+              setRestoreOpen(true);
+            }}
+            className="h-12 w-full rounded-full border border-zinc-200 bg-white/80 text-sm font-medium text-zinc-800 transition-transform duration-100 hover:bg-white active:scale-[0.98] disabled:opacity-50 dark:border-violet-400/15 dark:bg-[#18132B] dark:text-zinc-100 dark:hover:bg-[#211A3A]"
+          >
+            Restore
+          </button>
+        </div>
+
+        {/* 3x4 Custom Numeric Keypad */}
+        <div className="mt-7 grid w-full max-w-[310px] grid-cols-3 gap-3">
+          {keypadRows.flat().map((digit) => (
+            <button
+              key={digit}
+              type="button"
+              disabled={busy || isLockedOut}
+              onClick={() => handleDigitPress(digit)}
+              className="flex h-14 items-center justify-center rounded-full border border-zinc-200 bg-white/85 text-xl font-medium text-zinc-900 transition-all duration-100 hover:bg-white active:scale-95 active:bg-violet-500/20 disabled:opacity-35 dark:border-violet-400/10 dark:bg-[#151126] dark:text-white dark:hover:bg-[#1D1734] dark:active:bg-violet-500/30"
+            >
+              {digit}
+            </button>
+          ))}
+
+          <div aria-hidden="true" />
+
+          <button
+            type="button"
+            disabled={busy || isLockedOut}
+            onClick={() => handleDigitPress('0')}
+            className="flex h-14 items-center justify-center rounded-full border border-zinc-200 bg-white/85 text-xl font-medium text-zinc-900 transition-all duration-100 hover:bg-white active:scale-95 active:bg-violet-500/20 disabled:opacity-35 dark:border-violet-400/10 dark:bg-[#151126] dark:text-white dark:hover:bg-[#1D1734] dark:active:bg-violet-500/30"
+          >
+            0
+          </button>
+
+          <button
+            type="button"
+            disabled={busy || isLockedOut}
+            onClick={handleBackspace}
+            aria-label="Backspace"
+            className="flex h-14 items-center justify-center rounded-full border border-zinc-200 bg-white/85 text-zinc-800 transition-all duration-100 hover:bg-white active:scale-95 active:bg-violet-500/20 disabled:opacity-35 dark:border-violet-400/10 dark:bg-[#151126] dark:text-white dark:hover:bg-[#1D1734] dark:active:bg-violet-500/30"
+          >
+            <Delete className="h-5 w-5" />
+          </button>
+        </div>
+      </motion.main>
+
+      <RecordModal
+        isOpen={restoreOpen}
+        onClose={() => setRestoreOpen(false)}
+        title="Restore Encrypted Backup"
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setRestoreOpen(false)}
+              className="inline-flex h-10 items-center rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
+            >
+              Cancel
+            </button>
             <button
               type="submit"
-              disabled={busy}
-              className="inline-flex h-11 w-full items-center justify-center rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+              form="lock-restore-form"
+              disabled={restoreBusy}
+              className="inline-flex h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-60"
             >
-              {busy ? 'Deriving key & decrypting...' : 'Unlock Vault'}
+              {restoreBusy && <LoadingSpinner size="sm" />}
+              <span>{restoreBusy ? 'Decrypting...' : 'Restore'}</span>
             </button>
+          </>
+        }
+      >
+        <form id="lock-restore-form" onSubmit={handleRestoreSubmit} className="space-y-4">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".vault,application/json"
+            onChange={handleBackupFileSelected}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-dashed border-zinc-300 bg-zinc-50 px-4 text-sm font-medium text-zinc-700 hover:border-violet-400 dark:border-violet-500/30 dark:bg-[#0D0A1A] dark:text-zinc-200"
+          >
+            <Upload className="h-4 w-4" />
+            <span className="truncate">
+              {backupFileName || 'Select .vault backup file'}
+            </span>
+          </button>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200 pt-4 text-xs dark:border-zinc-800">
-              <button
-                type="button"
-                onClick={() => {
-                  setRestoreMode(true);
-                  setError(null);
-                }}
-                className="font-medium text-zinc-600 hover:text-zinc-900 hover:underline dark:text-zinc-400 dark:hover:text-zinc-100"
-              >
-                Restore .vault backup
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmWipeOpen(true)}
-                className="inline-flex items-center gap-1 font-medium text-red-600 hover:underline dark:text-red-400"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>Reset / Wipe Vault</span>
-              </button>
+          <FieldWrapper label="Backup PIN or Passphrase" htmlFor="restoreBackupPass">
+            <SecretInput
+              id="restoreBackupPass"
+              value={backupPassword}
+              onChange={(e) => setBackupPassword(e.target.value)}
+              placeholder="Enter backup PIN or passphrase"
+            />
+          </FieldWrapper>
+
+          {restoreError && (
+            <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{restoreError}</span>
             </div>
-          </form>
-        )}
-      </main>
-
-      <footer className="mx-auto w-full max-w-md text-center text-xs text-zinc-500 dark:text-zinc-400">
-        Zero-knowledge AES-256-GCM encryption. If you forget your Master Password, encrypted
-        records cannot be recovered without a backup.
-      </footer>
+          )}
+        </form>
+      </RecordModal>
 
       <ConfirmDialog
         isOpen={confirmWipeOpen}
         onClose={() => setConfirmWipeOpen(false)}
         onConfirm={() => {
+          resetLockoutState();
+          setFailedAttempts(0);
+          setLockedUntil(null);
           void onWipeVault();
-          setPassword('');
+          setPin('');
           setError(null);
         }}
-        title="Permanently wipe encrypted vault?"
-        description="This deletes the encrypted vault stored on this device so you can set a new Master Password. All current records will be permanently lost unless you have a backup."
-        confirmLabel="Wipe & Reset Vault"
+        title="Reset encrypted vault?"
+        description="This permanently deletes the encrypted vault stored on this device so you can create a new 6-digit PIN."
+        confirmLabel="Reset Vault"
       />
     </div>
   );

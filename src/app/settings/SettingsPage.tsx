@@ -16,10 +16,12 @@ import {
   Upload,
 } from 'lucide-react';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
-import { FieldWrapper, inputBaseClass, SecretInput } from '../../components/FormPrimitives';
+import { CustomSelect } from '../../components/CustomSelect';
+import { FieldWrapper, SecretInput } from '../../components/FormPrimitives';
+import { LoadingSpinner } from '../../components/LoadingSpinner';
 import { PWAInstallButton } from '../../components/PWAInstallButton';
 import { RecordModal } from '../../components/RecordModal';
-import { evaluatePasswordStrength, VaultCryptoError } from '../../lib/crypto';
+import { VaultCryptoError } from '../../lib/crypto';
 import {
   exportEncryptedVaultFile,
   exportPlainCsvFile,
@@ -73,7 +75,7 @@ export function SettingsPage({
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
-  // Change Master Password Modal
+  // Change Vault PIN Modal
   const [pwModalOpen, setPwModalOpen] = useState(false);
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
@@ -81,10 +83,11 @@ export function SettingsPage({
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwBusy, setPwBusy] = useState(false);
 
-  // Plain Export Password Confirmation Modal
+  // Plain Export Verification Modal
   const [plainExportFormat, setPlainExportFormat] = useState<PlainExportFormat | null>(null);
   const [exportVerifyPw, setExportVerifyPw] = useState('');
   const [exportVerifyError, setExportVerifyError] = useState<string | null>(null);
+  const [plainExportBusy, setPlainExportBusy] = useState(false);
 
   // Encrypted .vault Export Modal
   const [vaultExportOpen, setVaultExportOpen] = useState(false);
@@ -106,29 +109,29 @@ export function SettingsPage({
     void getStorageDiagnostics().then(setDiagnostics);
   }, [vault]);
 
+  const customRecordsCount = (vault.customRecords ?? []).length;
   const totalRecords =
     vault.banks.length +
     vault.passwords.length +
     vault.socialAccounts.length +
     vault.secretCodes.length +
-    vault.notes.length;
-
-  const strength = evaluatePasswordStrength(newPw);
+    vault.notes.length +
+    customRecordsCount;
 
   const handlePasswordChangeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setPwError(null);
 
     if (!onVerifyMasterPassword(currentPw)) {
-      setPwError('Current Master Password is incorrect.');
+      setPwError('Current Vault PIN is incorrect.');
       return;
     }
-    if (newPw.length < 6) {
-      setPwError('New password must be at least 6 characters.');
+    if (!/^\d{6}$/.test(newPw)) {
+      setPwError('New Vault PIN must be exactly 6 digits (0–9).');
       return;
     }
     if (newPw !== confirmNewPw) {
-      setPwError('New passwords do not match.');
+      setPwError('New PINs do not match.');
       return;
     }
 
@@ -141,11 +144,11 @@ export function SettingsPage({
       setConfirmNewPw('');
       onNotify(
         'success',
-        'Master Password updated',
+        'Vault PIN updated',
         'Vault re-encrypted with a fresh salt and IV.'
       );
     } catch (err) {
-      setPwError(err instanceof Error ? err.message : 'Could not update Master Password.');
+      setPwError(err instanceof Error ? err.message : 'Could not update Vault PIN.');
     } finally {
       setPwBusy(false);
     }
@@ -156,10 +159,11 @@ export function SettingsPage({
     setExportVerifyError(null);
 
     if (!onVerifyMasterPassword(exportVerifyPw)) {
-      setExportVerifyError('Incorrect Master Password.');
+      setExportVerifyError('Incorrect Vault PIN.');
       return;
     }
 
+    setPlainExportBusy(true);
     try {
       if (plainExportFormat === 'json') {
         await exportPlainJsonFile(vault);
@@ -178,6 +182,8 @@ export function SettingsPage({
       setExportVerifyPw('');
     } catch {
       setExportVerifyError('Could not export file on this device.');
+    } finally {
+      setPlainExportBusy(false);
     }
   };
 
@@ -186,8 +192,8 @@ export function SettingsPage({
     setVaultExportError(null);
 
     if (vaultExportMode === 'custom') {
-      if (vaultExportPassphrase.length < 6) {
-        setVaultExportError('Backup passphrase must be at least 6 characters.');
+      if (vaultExportPassphrase.length < 4) {
+        setVaultExportError('Backup passphrase must be at least 4 characters.');
         return;
       }
       setVaultExportBusy(true);
@@ -206,7 +212,7 @@ export function SettingsPage({
     }
 
     if (!onVerifyMasterPassword(vaultExportPassphrase)) {
-      setVaultExportError('Enter your current Master Password to confirm.');
+      setVaultExportError('Enter your current Vault PIN to confirm.');
       return;
     }
 
@@ -246,7 +252,7 @@ export function SettingsPage({
       return;
     }
     if (!restorePassphrase) {
-      setRestoreError('Enter the passphrase used to encrypt this backup.');
+      setRestoreError('Enter the PIN or passphrase used to encrypt this backup.');
       return;
     }
 
@@ -272,23 +278,23 @@ export function SettingsPage({
 
   const collectionBreakdown = [
     { key: 'banks', label: 'Bank Details', count: vault.banks.length },
-    { key: 'passwords', label: 'Password Manager', count: vault.passwords.length },
+    { key: 'passwords', label: 'Passwords', count: vault.passwords.length },
     { key: 'socialAccounts', label: 'Social Accounts', count: vault.socialAccounts.length },
     { key: 'secretCodes', label: 'Secret Codes', count: vault.secretCodes.length },
     { key: 'notes', label: 'Private Notes', count: vault.notes.length },
+    { key: 'customRecords', label: 'Custom', count: customRecordsCount },
   ];
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6">
-      <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
+    <div className="mx-auto max-w-4xl space-y-5 sm:space-y-6">
+      <section className="rounded-2xl border border-zinc-200 bg-white p-4 sm:p-6 dark:border-violet-500/20 dark:bg-[#130F23]">
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div>
             <h2 className="font-display text-base font-semibold text-zinc-900 dark:text-zinc-100">
               Appearance &amp; Offline App
             </h2>
             <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
-              Choose light or dark mode, or install Personal Digital Vault to your Android home
-              screen for standalone offline access.
+              Switch theme or install Personal Digital Vault for offline access.
             </p>
           </div>
 
@@ -296,7 +302,7 @@ export function SettingsPage({
             <PWAInstallButton />
 
             <div
-              className="inline-flex rounded-lg border border-zinc-200 bg-zinc-100 p-1 dark:border-zinc-700 dark:bg-zinc-950"
+              className="inline-flex rounded-xl border border-zinc-200 bg-zinc-100 p-1 dark:border-violet-500/20 dark:bg-[#0D0A1A]"
               role="group"
               aria-label="Color theme"
             >
@@ -307,9 +313,9 @@ export function SettingsPage({
                   onNotify('info', 'Light mode enabled');
                 }}
                 className={cn(
-                  'inline-flex h-9 items-center gap-2 rounded-md px-3.5 text-sm font-medium transition-colors whitespace-nowrap',
+                  'inline-flex h-9 items-center gap-2 rounded-lg px-3.5 text-sm font-medium transition-colors whitespace-nowrap',
                   theme === 'light'
-                    ? 'bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100'
+                    ? 'bg-white text-zinc-900 shadow-sm dark:bg-violet-500/25 dark:text-white'
                     : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
                 )}
               >
@@ -323,9 +329,9 @@ export function SettingsPage({
                   onNotify('info', 'Dark mode enabled');
                 }}
                 className={cn(
-                  'inline-flex h-9 items-center gap-2 rounded-md px-3.5 text-sm font-medium transition-colors whitespace-nowrap',
+                  'inline-flex h-9 items-center gap-2 rounded-lg px-3.5 text-sm font-medium transition-colors whitespace-nowrap',
                   theme === 'dark'
-                    ? 'bg-zinc-900 text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-900'
+                    ? 'bg-violet-600 text-white shadow-sm'
                     : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
                 )}
               >
@@ -337,17 +343,17 @@ export function SettingsPage({
         </div>
       </section>
 
-      <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex items-start justify-between gap-4 border-b border-zinc-200 pb-4 dark:border-zinc-800">
+      <section className="rounded-2xl border border-zinc-200 bg-white p-4 sm:p-6 dark:border-violet-500/20 dark:bg-[#130F23]">
+        <div className="flex items-start justify-between gap-4 border-b border-zinc-200 pb-4 dark:border-violet-500/15">
           <div>
             <h2 className="font-display text-base font-semibold text-zinc-900 dark:text-zinc-100">
-              Security &amp; Master Password
+              Security &amp; Vault PIN
             </h2>
             <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
-              Manage vault locking behavior and rotate your AES-256 Master Password.
+              Manage vault auto-locking and update your 6-digit AES-256 encryption PIN.
             </p>
           </div>
-          <ShieldCheck className="h-5 w-5 shrink-0 text-zinc-400" />
+          <ShieldCheck className="h-5 w-5 shrink-0 text-violet-500" />
         </div>
 
         <div className="mt-5 flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
@@ -362,11 +368,12 @@ export function SettingsPage({
               Automatically clears decrypted data from memory when idle.
             </p>
           </div>
-          <select
+          <CustomSelect
             id="autoLockSelect"
-            value={autoLockMinutes}
-            onChange={(e) => {
-              const mins = Number(e.target.value) as AutoLockMinutes;
+            ariaLabel="Auto-lock timeout"
+            value={String(autoLockMinutes)}
+            onChange={(val) => {
+              const mins = Number(val) as AutoLockMinutes;
               onAutoLockChange(mins);
               onNotify(
                 'info',
@@ -374,16 +381,17 @@ export function SettingsPage({
                 mins === 0 ? 'Auto-lock disabled.' : `Vault will lock after ${mins} min idle.`
               );
             }}
-            className={cn(inputBaseClass, 'sm:w-48')}
-          >
-            <option value={1}>After 1 minute</option>
-            <option value={5}>After 5 minutes</option>
-            <option value={15}>After 15 minutes</option>
-            <option value={0}>Never (Manual lock)</option>
-          </select>
+            className="sm:w-52"
+            options={[
+              { label: 'After 1 minute', value: '1' },
+              { label: 'After 5 minutes', value: '5' },
+              { label: 'After 15 minutes', value: '15' },
+              { label: 'Never (Manual lock)', value: '0' },
+            ]}
+          />
         </div>
 
-        <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-zinc-100 pt-5 dark:border-zinc-800">
+        <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-zinc-100 pt-5 dark:border-violet-500/15">
           <button
             type="button"
             onClick={() => {
@@ -393,16 +401,16 @@ export function SettingsPage({
               setConfirmNewPw('');
               setPwModalOpen(true);
             }}
-            className="inline-flex h-10 items-center gap-2 rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+            className="inline-flex h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500"
           >
             <KeyRound className="h-4 w-4" />
-            <span>Change Master Password</span>
+            <span>Change Vault PIN</span>
           </button>
 
           <button
             type="button"
             onClick={onLockVault}
-            className="inline-flex h-10 items-center gap-2 rounded-lg border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            className="inline-flex h-10 items-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
           >
             <Lock className="h-4 w-4" />
             <span>Lock Vault Now</span>
@@ -410,8 +418,8 @@ export function SettingsPage({
         </div>
       </section>
 
-      <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex items-start justify-between gap-4 border-b border-zinc-200 pb-4 dark:border-zinc-800">
+      <section className="rounded-2xl border border-zinc-200 bg-white p-4 sm:p-6 dark:border-violet-500/20 dark:bg-[#130F23]">
+        <div className="flex items-start justify-between gap-4 border-b border-zinc-200 pb-4 dark:border-violet-500/15">
           <div>
             <h2 className="font-display text-base font-semibold text-zinc-900 dark:text-zinc-100">
               Export &amp; Backup
@@ -423,11 +431,11 @@ export function SettingsPage({
               <code className="font-mono text-xs">.csv</code> files.
             </p>
           </div>
-          <Download className="h-5 w-5 shrink-0 text-zinc-400" />
+          <Download className="h-5 w-5 shrink-0 text-violet-500" />
         </div>
 
         <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2">
-          <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/60">
+          <div className="rounded-2xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-violet-500/20 dark:bg-[#0D0A1A]">
             <h3 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100">
               Encrypted Backup (.vault)
             </h3>
@@ -444,7 +452,7 @@ export function SettingsPage({
                   setVaultExportMode('master');
                   setVaultExportOpen(true);
                 }}
-                className="inline-flex h-10 items-center gap-2 rounded-lg bg-zinc-900 px-3.5 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+                className="inline-flex h-10 items-center gap-2 rounded-xl bg-violet-600 px-3.5 text-xs font-medium text-white hover:bg-violet-500"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>Export .vault</span>
@@ -459,7 +467,7 @@ export function SettingsPage({
                   setRestorePassphrase('');
                   setRestoreOpen(true);
                 }}
-                className="inline-flex h-10 items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+                className="inline-flex h-10 items-center gap-2 rounded-xl border border-zinc-200 bg-white px-3.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
               >
                 <Upload className="h-3.5 w-3.5" />
                 <span>Restore .vault</span>
@@ -467,12 +475,12 @@ export function SettingsPage({
             </div>
           </div>
 
-          <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/60">
+          <div className="rounded-2xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-violet-500/20 dark:bg-[#0D0A1A]">
             <h3 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100">
               Plain Unencrypted Exports
             </h3>
             <p className="mt-1 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-              Requires Master Password verification. Readable in any text editor, JSON viewer, or
+              Requires Vault PIN verification. Readable in any text editor, JSON viewer, or
               spreadsheet app.
             </p>
             <div className="mt-4 flex flex-wrap gap-2">
@@ -483,7 +491,7 @@ export function SettingsPage({
                   setExportVerifyPw('');
                   setPlainExportFormat('json');
                 }}
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
               >
                 <Database className="h-3.5 w-3.5" />
                 <span>JSON</span>
@@ -496,7 +504,7 @@ export function SettingsPage({
                   setExportVerifyPw('');
                   setPlainExportFormat('txt');
                 }}
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
               >
                 <FileText className="h-3.5 w-3.5" />
                 <span>TXT</span>
@@ -509,7 +517,7 @@ export function SettingsPage({
                   setExportVerifyPw('');
                   setPlainExportFormat('csv');
                 }}
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" />
                 <span>CSV</span>
@@ -519,18 +527,18 @@ export function SettingsPage({
         </div>
       </section>
 
-      <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex items-start justify-between gap-4 border-b border-zinc-200 pb-4 dark:border-zinc-800">
+      <section className="rounded-2xl border border-zinc-200 bg-white p-4 sm:p-6 dark:border-violet-500/20 dark:bg-[#130F23]">
+        <div className="flex items-start justify-between gap-4 border-b border-zinc-200 pb-4 dark:border-violet-500/15">
           <div>
             <h2 className="font-display text-base font-semibold text-zinc-900 dark:text-zinc-100">
               Private Device Storage &amp; Records
             </h2>
             <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
-              Encrypted vault data lives inside sandboxed browser storage hidden from Android
-              file managers.
+              Encrypted vault data lives inside sandboxed private storage hidden from Android file
+              managers.
             </p>
           </div>
-          <HardDrive className="h-5 w-5 shrink-0 text-zinc-400" />
+          <HardDrive className="h-5 w-5 shrink-0 text-violet-500" />
         </div>
 
         <dl className="mt-5 grid grid-cols-1 gap-4 text-sm sm:grid-cols-3">
@@ -564,13 +572,13 @@ export function SettingsPage({
           </div>
         </dl>
 
-        <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3">
           {collectionBreakdown.map((item) => (
             <div
               key={item.key}
-              className="rounded-lg border border-zinc-200 bg-zinc-50/70 px-3.5 py-2.5 dark:border-zinc-800 dark:bg-zinc-950/60"
+              className="rounded-xl border border-zinc-200 bg-zinc-50/70 px-3.5 py-2.5 dark:border-violet-500/20 dark:bg-[#0D0A1A]"
             >
-              <div className="text-xs text-zinc-500 dark:text-zinc-400">{item.label}</div>
+              <div className="truncate text-xs text-zinc-500 dark:text-zinc-400">{item.label}</div>
               <div className="font-display mt-1 text-lg font-semibold text-zinc-900 tabular-nums dark:text-zinc-100">
                 {item.count}
               </div>
@@ -578,13 +586,13 @@ export function SettingsPage({
           ))}
         </div>
 
-        <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-zinc-100 pt-5 dark:border-zinc-800">
+        <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-zinc-100 pt-5 dark:border-violet-500/15">
           <button
             type="button"
             onClick={() => setConfirmResetOpen(true)}
-            className="inline-flex h-10 items-center gap-2 rounded-lg border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            className="inline-flex h-10 items-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 whitespace-nowrap dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
           >
-            <RotateCcw className="h-4 w-4" />
+            <RotateCcw className="h-4 w-4 shrink-0" />
             <span>Load Sample Demo Data</span>
           </button>
 
@@ -592,27 +600,27 @@ export function SettingsPage({
             type="button"
             onClick={() => setConfirmClearOpen(true)}
             disabled={totalRecords === 0}
-            className="inline-flex h-10 items-center gap-2 rounded-lg border border-red-200 bg-white px-4 text-sm font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-900/60 dark:bg-zinc-900 dark:text-red-400 dark:hover:bg-red-950/40"
+            className="inline-flex h-10 items-center gap-2 rounded-xl border border-red-200 bg-white px-4 text-sm font-medium text-red-600 hover:bg-red-50 whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-900/60 dark:bg-[#19142B] dark:text-red-400 dark:hover:bg-red-950/40"
           >
-            <Trash2 className="h-4 w-4" />
+            <Trash2 className="h-4 w-4 shrink-0" />
             <span>Clear All Records</span>
           </button>
         </div>
       </section>
 
-      {/* Change Master Password Modal */}
+      {/* Change Vault PIN Modal */}
       <RecordModal
         isOpen={pwModalOpen}
         onClose={() => setPwModalOpen(false)}
-        title="Change Master Password"
-        subtitle="Re-encrypts all vault records with a new cryptographic salt and IV."
+        title="Change Vault PIN"
+        subtitle="Re-encrypts all vault records with a new 6-digit PIN, salt, and IV."
         maxWidthClass="max-w-md"
         footer={
           <>
             <button
               type="button"
               onClick={() => setPwModalOpen(false)}
-              className="inline-flex h-10 items-center rounded-lg border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+              className="inline-flex h-10 items-center rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
             >
               Cancel
             </button>
@@ -620,97 +628,96 @@ export function SettingsPage({
               type="submit"
               form="change-pw-form"
               disabled={pwBusy}
-              className="inline-flex h-10 items-center rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+              className="inline-flex h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-60"
             >
-              {pwBusy ? 'Re-encrypting...' : 'Update Password'}
+              {pwBusy && <LoadingSpinner size="sm" />}
+              <span>{pwBusy ? 'Re-encrypting...' : 'Update PIN'}</span>
             </button>
           </>
         }
       >
         <form id="change-pw-form" onSubmit={handlePasswordChangeSubmit} className="space-y-4">
-          <FieldWrapper label="Current Master Password" htmlFor="curMasterPw" required>
+          <FieldWrapper label="Current Vault PIN" htmlFor="curMasterPw">
             <SecretInput
               id="curMasterPw"
+              inputMode="numeric"
+              maxLength={12}
               value={currentPw}
-              onChange={(e) => setCurrentPw(e.target.value)}
-              placeholder="Current password"
-              autoComplete="current-password"
+              onChange={(e) => setCurrentPw(e.target.value.replace(/\D/g, '').slice(0, 12))}
+              placeholder="Current PIN"
             />
           </FieldWrapper>
 
-          <FieldWrapper label="New Master Password" htmlFor="newMasterPw" required>
+          <FieldWrapper label="New 6-Digit PIN" htmlFor="newMasterPw">
             <SecretInput
               id="newMasterPw"
+              inputMode="numeric"
+              maxLength={6}
               value={newPw}
-              onChange={(e) => setNewPw(e.target.value)}
-              placeholder="Minimum 6 characters"
-              autoComplete="new-password"
+              onChange={(e) => setNewPw(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              placeholder="Enter 6 digits"
             />
-            {newPw && (
-              <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                Strength: {strength.label}
-              </p>
-            )}
           </FieldWrapper>
 
-          <FieldWrapper label="Confirm New Password" htmlFor="confirmNewMasterPw" required>
+          <FieldWrapper label="Confirm New PIN" htmlFor="confirmNewMasterPw">
             <SecretInput
               id="confirmNewMasterPw"
+              inputMode="numeric"
+              maxLength={6}
               value={confirmNewPw}
-              onChange={(e) => setConfirmNewPw(e.target.value)}
-              placeholder="Re-enter new password"
-              autoComplete="new-password"
+              onChange={(e) => setConfirmNewPw(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              placeholder="Re-enter 6 digits"
             />
           </FieldWrapper>
 
-          {pwError && (
-            <p className="text-xs text-red-600 dark:text-red-400">{pwError}</p>
-          )}
+          {pwError && <p className="text-xs text-red-600 dark:text-red-400">{pwError}</p>}
         </form>
       </RecordModal>
 
-      {/* Plain Export Master Password Confirmation Modal */}
+      {/* Plain Export Verification Modal */}
       <RecordModal
         isOpen={Boolean(plainExportFormat)}
         onClose={() => setPlainExportFormat(null)}
         title={`Export Unencrypted ${plainExportFormat?.toUpperCase() ?? ''}`}
-        subtitle="Verify your Master Password to download a readable export."
+        subtitle="Verify your Vault PIN to export a readable file."
         maxWidthClass="max-w-md"
         footer={
           <>
             <button
               type="button"
               onClick={() => setPlainExportFormat(null)}
-              className="inline-flex h-10 items-center rounded-lg border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+              className="inline-flex h-10 items-center rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
             >
               Cancel
             </button>
             <button
               type="submit"
               form="plain-export-form"
-              className="inline-flex h-10 items-center rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+              disabled={plainExportBusy}
+              className="inline-flex h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-60"
             >
-              Download {plainExportFormat?.toUpperCase()}
+              {plainExportBusy && <LoadingSpinner size="sm" />}
+              <span>Download {plainExportFormat?.toUpperCase()}</span>
             </button>
           </>
         }
       >
         <form id="plain-export-form" onSubmit={handlePlainExportSubmit} className="space-y-4">
-          <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs leading-relaxed text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+          <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs leading-relaxed text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
               This file is <strong>unencrypted plaintext</strong>. Anyone with access to the
-              downloaded file can read your records.
+              exported file can read your records.
             </span>
           </div>
 
-          <FieldWrapper label="Confirm Master Password" htmlFor="plainExportPw" required>
+          <FieldWrapper label="Confirm Vault PIN" htmlFor="plainExportPw">
             <SecretInput
               id="plainExportPw"
+              inputMode="numeric"
               value={exportVerifyPw}
               onChange={(e) => setExportVerifyPw(e.target.value)}
-              placeholder="Enter Master Password"
-              autoFocus
+              placeholder="Enter Vault PIN"
             />
           </FieldWrapper>
 
@@ -725,14 +732,14 @@ export function SettingsPage({
         isOpen={vaultExportOpen}
         onClose={() => setVaultExportOpen(false)}
         title="Export Encrypted .vault Backup"
-        subtitle="Choose whether to encrypt the backup with your Master Password or a custom passphrase."
+        subtitle="Encrypt the backup with your current Vault PIN or a custom passphrase."
         maxWidthClass="max-w-md"
         footer={
           <>
             <button
               type="button"
               onClick={() => setVaultExportOpen(false)}
-              className="inline-flex h-10 items-center rounded-lg border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+              className="inline-flex h-10 items-center rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
             >
               Cancel
             </button>
@@ -740,15 +747,16 @@ export function SettingsPage({
               type="submit"
               form="vault-export-form"
               disabled={vaultExportBusy}
-              className="inline-flex h-10 items-center rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+              className="inline-flex h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-60"
             >
-              {vaultExportBusy ? 'Encrypting...' : 'Download .vault'}
+              {vaultExportBusy && <LoadingSpinner size="sm" />}
+              <span>{vaultExportBusy ? 'Encrypting...' : 'Download .vault'}</span>
             </button>
           </>
         }
       >
         <form id="vault-export-form" onSubmit={handleVaultExportSubmit} className="space-y-4">
-          <div className="grid grid-cols-2 gap-2 rounded-lg border border-zinc-200 bg-zinc-100 p-1 dark:border-zinc-700 dark:bg-zinc-950">
+          <div className="grid grid-cols-2 gap-2 rounded-xl border border-zinc-200 bg-zinc-100 p-1 dark:border-violet-500/20 dark:bg-[#0D0A1A]">
             <button
               type="button"
               onClick={() => {
@@ -757,13 +765,13 @@ export function SettingsPage({
                 setVaultExportError(null);
               }}
               className={cn(
-                'h-9 rounded-md text-xs font-medium transition-colors',
+                'h-9 rounded-lg text-xs font-medium transition-colors',
                 vaultExportMode === 'master'
-                  ? 'bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100'
+                  ? 'bg-white text-zinc-900 shadow-sm dark:bg-violet-600 dark:text-white'
                   : 'text-zinc-600 dark:text-zinc-400'
               )}
             >
-              Use Master Password
+              Use Vault PIN
             </button>
             <button
               type="button"
@@ -773,9 +781,9 @@ export function SettingsPage({
                 setVaultExportError(null);
               }}
               className={cn(
-                'h-9 rounded-md text-xs font-medium transition-colors',
+                'h-9 rounded-lg text-xs font-medium transition-colors',
                 vaultExportMode === 'custom'
-                  ? 'bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100'
+                  ? 'bg-white text-zinc-900 shadow-sm dark:bg-violet-600 dark:text-white'
                   : 'text-zinc-600 dark:text-zinc-400'
               )}
             >
@@ -786,11 +794,10 @@ export function SettingsPage({
           <FieldWrapper
             label={
               vaultExportMode === 'master'
-                ? 'Confirm Master Password'
+                ? 'Confirm Vault PIN'
                 : 'Backup Encryption Passphrase'
             }
             htmlFor="vaultExportPass"
-            required
           >
             <SecretInput
               id="vaultExportPass"
@@ -798,7 +805,7 @@ export function SettingsPage({
               onChange={(e) => setVaultExportPassphrase(e.target.value)}
               placeholder={
                 vaultExportMode === 'master'
-                  ? 'Enter Master Password'
+                  ? 'Enter Vault PIN'
                   : 'Enter custom backup passphrase'
               }
             />
@@ -822,7 +829,7 @@ export function SettingsPage({
             <button
               type="button"
               onClick={() => setRestoreOpen(false)}
-              className="inline-flex h-10 items-center rounded-lg border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+              className="inline-flex h-10 items-center rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
             >
               Cancel
             </button>
@@ -830,9 +837,10 @@ export function SettingsPage({
               type="submit"
               form="vault-restore-form"
               disabled={restoreBusy}
-              className="inline-flex h-10 items-center rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+              className="inline-flex h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-60"
             >
-              {restoreBusy ? 'Decrypting...' : 'Restore Backup'}
+              {restoreBusy && <LoadingSpinner size="sm" />}
+              <span>{restoreBusy ? 'Decrypting...' : 'Restore Backup'}</span>
             </button>
           </>
         }
@@ -848,7 +856,7 @@ export function SettingsPage({
           <button
             type="button"
             onClick={() => restoreInputRef.current?.click()}
-            className="flex h-11 w-full items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-300 bg-zinc-50 px-4 text-sm font-medium text-zinc-700 hover:border-zinc-400 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            className="flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-dashed border-zinc-300 bg-zinc-50 px-4 text-sm font-medium text-zinc-700 hover:border-violet-400 dark:border-violet-500/30 dark:bg-[#0D0A1A] dark:text-zinc-200"
           >
             <Upload className="h-4 w-4" />
             <span className="truncate">
@@ -856,12 +864,12 @@ export function SettingsPage({
             </span>
           </button>
 
-          <FieldWrapper label="Backup Passphrase" htmlFor="settingsRestorePw" required>
+          <FieldWrapper label="Backup PIN or Passphrase" htmlFor="settingsRestorePw">
             <SecretInput
               id="settingsRestorePw"
               value={restorePassphrase}
               onChange={(e) => setRestorePassphrase(e.target.value)}
-              placeholder="Enter backup passphrase"
+              placeholder="Enter backup PIN or passphrase"
             />
           </FieldWrapper>
 
@@ -896,7 +904,7 @@ export function SettingsPage({
           onNotify('info', 'All records cleared', 'Your encrypted vault is now empty.');
         }}
         title="Clear all vault records?"
-        description="This removes every record from all 5 collections inside your encrypted vault. Your Master Password remains active."
+        description="This removes every record and custom category inside your encrypted vault. Your Vault PIN remains active."
         confirmLabel="Clear All Records"
       />
     </div>

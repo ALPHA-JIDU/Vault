@@ -1,5 +1,7 @@
-export type VaultRoute =
+export type CoreVaultRoute =
   | 'dashboard'
+  | 'search'
+  | 'pinned'
   | 'banks'
   | 'passwords'
   | 'social-accounts'
@@ -7,12 +9,15 @@ export type VaultRoute =
   | 'notes'
   | 'settings';
 
+export type VaultRoute = CoreVaultRoute | `custom:${string}`;
+
 export type CollectionKey =
   | 'banks'
   | 'passwords'
   | 'socialAccounts'
   | 'secretCodes'
-  | 'notes';
+  | 'notes'
+  | 'customRecords';
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -20,14 +25,53 @@ export type AutoLockMinutes = 1 | 5 | 15 | 0;
 
 export type StorageBackendType = 'android-private' | 'opfs' | 'indexeddb';
 
-export type BankAccountType =
-  | 'Checking'
-  | 'Savings'
-  | 'Business'
-  | 'Credit'
-  | 'Investment';
+export type BankAccountType = string;
 
 export type CardType = 'Debit' | 'Credit' | 'Virtual' | 'None';
+
+export interface RecoveryContact {
+  id: string;
+  type: 'email' | 'phone';
+  label?: string;
+  value: string;
+}
+
+export interface CustomCardLine {
+  id: string;
+  label: string;
+  value: string;
+  showCopy: boolean;
+  maskValue?: boolean;
+}
+
+export type CustomCategoryIcon =
+  | 'folder'
+  | 'key'
+  | 'shield'
+  | 'credit-card'
+  | 'globe'
+  | 'file-text'
+  | 'smartphone'
+  | 'lock';
+
+export interface CustomCategory {
+  id: string;
+  name: string;
+  icon: CustomCategoryIcon;
+  createdAt: string;
+}
+
+export interface CustomRecord {
+  id: string;
+  categoryId: string;
+  title: string;
+  notes: string;
+  recoveryContacts?: RecoveryContact[];
+  customLines: CustomCardLine[];
+  pinned?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface BankRecord {
   id: string;
@@ -41,18 +85,14 @@ export interface BankRecord {
   cardType: CardType;
   expiry: string;
   notes: string;
+  recoveryContacts?: RecoveryContact[];
+  customLines?: CustomCardLine[];
+  pinned?: boolean;
   createdAt: string;
   updatedAt: string;
 }
 
-export type PasswordCategory =
-  | 'Finance'
-  | 'Work'
-  | 'Shopping'
-  | 'Developer'
-  | 'Entertainment'
-  | 'Utilities'
-  | 'Other';
+export type PasswordCategory = string;
 
 export interface PasswordRecord {
   id: string;
@@ -63,20 +103,14 @@ export interface PasswordRecord {
   password: string;
   category: PasswordCategory;
   notes: string;
+  recoveryContacts?: RecoveryContact[];
+  customLines?: CustomCardLine[];
+  pinned?: boolean;
   createdAt: string;
   updatedAt: string;
 }
 
-export type SocialPlatform =
-  | 'Facebook'
-  | 'Instagram'
-  | 'Google'
-  | 'LinkedIn'
-  | 'X'
-  | 'TikTok'
-  | 'GitHub'
-  | 'Discord'
-  | 'Other';
+export type SocialPlatform = string;
 
 export interface SocialAccountRecord {
   id: string;
@@ -87,18 +121,15 @@ export interface SocialAccountRecord {
   password: string;
   recoveryEmail: string;
   phone: string;
+  recoveryContacts?: RecoveryContact[];
+  customLines?: CustomCardLine[];
   notes: string;
+  pinned?: boolean;
   createdAt: string;
   updatedAt: string;
 }
 
-export type SecretCodeCategory =
-  | '2FA Backup'
-  | 'Recovery Key'
-  | 'PIN'
-  | 'Access Token'
-  | 'License Key'
-  | 'Safe Combination';
+export type SecretCodeCategory = string;
 
 export interface SecretCodeRecord {
   id: string;
@@ -108,17 +139,14 @@ export interface SecretCodeRecord {
   service: string;
   description: string;
   notes: string;
+  recoveryContacts?: RecoveryContact[];
+  customLines?: CustomCardLine[];
+  pinned?: boolean;
   createdAt: string;
   updatedAt: string;
 }
 
-export type NoteCategory =
-  | 'Personal'
-  | 'Finance'
-  | 'Security'
-  | 'Work'
-  | 'Travel'
-  | 'Legal';
+export type NoteCategory = string;
 
 export interface NoteRecord {
   id: string;
@@ -126,6 +154,8 @@ export interface NoteRecord {
   description: string;
   category: NoteCategory;
   tags: string[];
+  customLines?: CustomCardLine[];
+  pinned?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -139,7 +169,9 @@ export type ActivityAction =
   | 'cleared'
   | 'unlocked'
   | 'exported'
-  | 'imported';
+  | 'imported'
+  | 'pinned'
+  | 'unpinned';
 
 export interface ActivityItem {
   id: string;
@@ -154,7 +186,8 @@ export type AnyVaultRecord =
   | PasswordRecord
   | SocialAccountRecord
   | SecretCodeRecord
-  | NoteRecord;
+  | NoteRecord
+  | CustomRecord;
 
 export interface ToastMessage {
   id: string;
@@ -174,6 +207,8 @@ export interface VaultStateSnapshot {
   socialAccounts: SocialAccountRecord[];
   secretCodes: SecretCodeRecord[];
   notes: NoteRecord[];
+  customCategories?: CustomCategory[];
+  customRecords?: CustomRecord[];
   activity: ActivityItem[];
   preferences?: VaultPreferences;
 }

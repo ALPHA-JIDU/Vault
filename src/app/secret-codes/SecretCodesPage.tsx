@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Copy, Edit2, Eye, EyeOff, Plus, Trash2 } from 'lucide-react';
+import { Copy, Edit2, Eye, EyeOff, FolderOpen, Pin, Plus, Trash2 } from 'lucide-react';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
-import { DataTable, type DataTableColumn } from '../../components/DataTable';
 import {
   DetailRow,
   FieldWrapper,
@@ -9,16 +8,41 @@ import {
   SecretInput,
   textareaBaseClass,
 } from '../../components/FormPrimitives';
+import {
+  buildCustomCardRows,
+  CategorySelectWithCustom,
+  CustomLinesEditor,
+  CustomLinesViewRows,
+  RecoveryContactsEditor,
+  RecoveryContactsViewRows,
+  sanitizeCustomLines,
+  sanitizeRecoveryContacts,
+} from '../../components/RecordExtrasEditor';
 import { RecordModal } from '../../components/RecordModal';
 import { SearchBar } from '../../components/SearchBar';
-import type { SecretCodeCategory, SecretCodeRecord } from '../../lib/types';
-import { copyTextToClipboard, formatDate, generateId, maskSecret } from '../../lib/utils';
+import { VaultRecordCard } from '../../components/VaultRecordCard';
+import type {
+  CustomCardLine,
+  RecoveryContact,
+  SecretCodeCategory,
+  SecretCodeRecord,
+} from '../../lib/types';
+import {
+  cn,
+  copyTextToClipboard,
+  formatDateTime,
+  formatSecretCodeRecordForCopy,
+  generateId,
+  isValidEmail,
+  maskSecret,
+} from '../../lib/utils';
 
 interface SecretCodesPageProps {
   records: SecretCodeRecord[];
   onCreate: (record: SecretCodeRecord, label: string) => void;
   onUpdate: (record: SecretCodeRecord, label: string) => void;
   onDelete: (id: string, label: string) => void;
+  onTogglePin: (id: string, label: string) => void;
   onLogCopy: (label: string) => void;
   onNotify: (type: 'success' | 'info' | 'error', title: string, description?: string) => void;
   openCreateTrigger?: number;
@@ -40,6 +64,8 @@ interface SecretCodeFormState {
   service: string;
   description: string;
   notes: string;
+  recoveryContacts: RecoveryContact[];
+  customLines: CustomCardLine[];
 }
 
 const EMPTY_FORM: SecretCodeFormState = {
@@ -49,6 +75,8 @@ const EMPTY_FORM: SecretCodeFormState = {
   service: '',
   description: '',
   notes: '',
+  recoveryContacts: [],
+  customLines: [],
 };
 
 export function SecretCodesPage({
@@ -56,6 +84,7 @@ export function SecretCodesPage({
   onCreate,
   onUpdate,
   onDelete,
+  onTogglePin,
   onLogCopy,
   onNotify,
   openCreateTrigger,
@@ -70,13 +99,13 @@ export function SecretCodesPage({
   const [editingRecord, setEditingRecord] = useState<SecretCodeRecord | null>(null);
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [form, setForm] = useState<SecretCodeFormState>(EMPTY_FORM);
-  const [errors, setErrors] = useState<Partial<Record<keyof SecretCodeFormState, string>>>({});
+  const [recoveryError, setRecoveryError] = useState<string | undefined>(undefined);
   const [deletingRecord, setDeletingRecord] = useState<SecretCodeRecord | null>(null);
 
   const openCreateModal = () => {
     setEditingRecord(null);
     setForm(EMPTY_FORM);
-    setErrors({});
+    setRecoveryError(undefined);
     setIsFormOpen(true);
   };
 
@@ -95,8 +124,12 @@ export function SecretCodesPage({
       service: record.service,
       description: record.description,
       notes: record.notes,
+      recoveryContacts: record.recoveryContacts
+        ? record.recoveryContacts.map((c) => ({ ...c }))
+        : [],
+      customLines: record.customLines ? record.customLines.map((l) => ({ ...l })) : [],
     });
-    setErrors({});
+    setRecoveryError(undefined);
     setViewingRecord(null);
     setIsFormOpen(true);
   };
@@ -106,39 +139,59 @@ export function SecretCodesPage({
     setRevealedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const handleCopy = async (value: string, title: string) => {
+  const handleCopy = async (value: string, fieldLabel: string, title: string) => {
+    if (!value) {
+      onNotify('info', 'Nothing to copy', `${fieldLabel} is blank.`);
+      return;
+    }
     const ok = await copyTextToClipboard(value);
     if (ok) {
-      onLogCopy(`${title} (Secret Code)`);
-      onNotify('success', 'Secret code copied', `${title} copied to clipboard.`);
+      onLogCopy(`${title} (${fieldLabel})`);
+      onNotify('success', `${fieldLabel} copied`, `${title} copied.`);
     } else {
       onNotify('error', 'Clipboard unavailable', 'Could not copy code.');
     }
   };
 
-  const validate = (): boolean => {
-    const nextErrors: Partial<Record<keyof SecretCodeFormState, string>> = {};
-    if (!form.title.trim()) nextErrors.title = 'Code title is required.';
-    if (!form.value.trim()) nextErrors.value = 'Code value is required.';
-    if (!form.service.trim()) nextErrors.service = 'Service or location is required.';
-    setErrors(nextErrors);
-    return Object.keys(nextErrors).length === 0;
+  const handleCopyAll = async (record: SecretCodeRecord) => {
+    const ok = await copyTextToClipboard(formatSecretCodeRecordForCopy(record));
+    if (ok) {
+      onLogCopy(`${record.title} (All Details)`);
+      onNotify('success', 'All details copied', `${record.title} copied as formatted text.`);
+    } else {
+      onNotify('error', 'Clipboard unavailable', 'Could not copy details.');
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!validate()) return;
+
+    const badEmail = form.recoveryContacts.find(
+      (c) => c.type === 'email' && c.value.trim() && !isValidEmail(c.value)
+    );
+    if (badEmail) {
+      setRecoveryError(`Invalid recovery email: ${badEmail.value}`);
+      return;
+    }
+    setRecoveryError(undefined);
 
     const now = new Date().toISOString();
+    const resolvedTitle = form.title.trim() || form.service.trim() || 'Untitled Secret Code';
+    const resolvedCategory = form.category.trim() || '2FA Backup';
+    const cleanContacts = sanitizeRecoveryContacts(form.recoveryContacts);
+    const cleanLines = sanitizeCustomLines(form.customLines);
+
     if (editingRecord) {
       const updated: SecretCodeRecord = {
         ...editingRecord,
-        title: form.title.trim(),
+        title: resolvedTitle,
         value: form.value.trim(),
-        category: form.category,
+        category: resolvedCategory,
         service: form.service.trim(),
         description: form.description.trim(),
         notes: form.notes.trim(),
+        recoveryContacts: cleanContacts,
+        customLines: cleanLines,
         updatedAt: now,
       };
       onUpdate(updated, updated.title);
@@ -146,20 +199,31 @@ export function SecretCodesPage({
     } else {
       const created: SecretCodeRecord = {
         id: generateId('code'),
-        title: form.title.trim(),
+        title: resolvedTitle,
         value: form.value.trim(),
-        category: form.category,
+        category: resolvedCategory,
         service: form.service.trim(),
         description: form.description.trim(),
         notes: form.notes.trim(),
+        recoveryContacts: cleanContacts,
+        customLines: cleanLines,
+        pinned: false,
         createdAt: now,
         updatedAt: now,
       };
       onCreate(created, created.title);
-      onNotify('success', 'Secret code added', `${created.title} stored.`);
+      onNotify('success', 'Secret code added', `${created.title} saved.`);
     }
     setIsFormOpen(false);
   };
+
+  const availableCategories = useMemo(
+    () =>
+      Array.from(
+        new Set([...CODE_CATEGORIES, ...records.map((r) => r.category).filter(Boolean)])
+      ),
+    [records]
+  );
 
   const filteredRecords = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -174,6 +238,8 @@ export function SecretCodesPage({
           item.service,
           item.description,
           item.notes,
+          ...(item.recoveryContacts ?? []).map((c) => `${c.label ?? ''} ${c.value}`),
+          ...(item.customLines ?? []).map((l) => `${l.label} ${l.value}`),
         ]
           .join(' ')
           .toLowerCase()
@@ -186,136 +252,29 @@ export function SecretCodesPage({
       });
   }, [records, searchQuery, categoryFilter, sortBy]);
 
-  const columns: DataTableColumn<SecretCodeRecord>[] = [
-    {
-      key: 'title',
-      header: 'Title & Service',
-      render: (item) => (
-        <div className="min-w-[190px]">
-          <button
-            type="button"
-            onClick={() => setViewingRecord(item)}
-            className="font-medium text-zinc-900 hover:underline text-left dark:text-zinc-100"
-          >
-            {item.title}
-          </button>
-          <div className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-            {item.category} · {item.service}
-          </div>
-        </div>
-      ),
-    },
-    {
-      key: 'value',
-      header: 'Code Value',
-      render: (item) => {
-        const revealed = isRevealed(item.id);
-        return (
-          <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums">
-            <span className="text-zinc-900 dark:text-zinc-100">
-              {revealed ? item.value : maskSecret(item.value, 4)}
-            </span>
-            <button
-              type="button"
-              onClick={() => handleCopy(item.value, item.title)}
-              aria-label={`Copy ${item.title}`}
-              className="rounded p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-            >
-              <Copy className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        );
-      },
-    },
-    {
-      key: 'description',
-      header: 'Description',
-      render: (item) => (
-        <span className="line-clamp-1 max-w-xs text-xs text-zinc-600 dark:text-zinc-400">
-          {item.description || '—'}
-        </span>
-      ),
-    },
-    {
-      key: 'actions',
-      header: 'Actions',
-      align: 'right',
-      render: (item) => {
-        const revealed = isRevealed(item.id);
-        return (
-          <div className="inline-flex items-center justify-end gap-1">
-            <button
-              type="button"
-              onClick={() => toggleReveal(item.id)}
-              aria-label={revealed ? 'Hide secret code' : 'Show secret code'}
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-            >
-              {revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewingRecord(item)}
-              className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
-            >
-              View
-            </button>
-            <button
-              type="button"
-              onClick={() => openEditModal(item)}
-              aria-label={`Edit ${item.title}`}
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-            >
-              <Edit2 className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setDeletingRecord(item)}
-              aria-label={`Delete ${item.title}`}
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-red-50 hover:text-red-600 dark:text-zinc-400 dark:hover:bg-red-950/50 dark:hover:text-red-400"
-            >
-              <Trash2 className="h-4 w-4" />
-            </button>
-          </div>
-        );
-      },
-    },
-  ];
+  const activeViewing = viewingRecord
+    ? records.find((r) => r.id === viewingRecord.id) ?? viewingRecord
+    : null;
+
+  const hasFilters = Boolean(searchQuery) || categoryFilter !== 'all';
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-        <p className="text-sm text-zinc-600 dark:text-zinc-400">
-          Fictional 2FA backup codes, recovery keys, PINs, and licenses.{' '}
-          <span className="font-mono tabular-nums text-zinc-900 dark:text-zinc-200">
-            {records.length}
-          </span>{' '}
-          {records.length === 1 ? 'code' : 'codes'} stored.
-        </p>
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 whitespace-nowrap shrink-0 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
-        >
-          <Plus className="h-4 w-4" />
-          <span>Add Secret Code</span>
-        </button>
-      </div>
-
+    <div className="space-y-4">
       <SearchBar
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
-        searchPlaceholder="Search title, service, code value, description..."
+        searchPlaceholder="Search title, service, code, description..."
         filterLabel="Category"
         filterValue={categoryFilter}
         onFilterChange={setCategoryFilter}
         filterOptions={[
           { label: 'All Categories', value: 'all' },
-          ...CODE_CATEGORIES.map((c) => ({ label: c, value: c })),
+          ...availableCategories.map((c) => ({ label: c, value: c })),
         ]}
         sortValue={sortBy}
         onSortChange={setSortBy}
         sortOptions={[
-          { label: 'Recently Updated', value: 'newest' },
+          { label: 'Recently Modified', value: 'newest' },
           { label: 'Title (A–Z)', value: 'title-asc' },
           { label: 'Service (A–Z)', value: 'service-asc' },
         ]}
@@ -323,162 +282,212 @@ export function SecretCodesPage({
           <button
             type="button"
             onClick={() => setRevealAll((prev) => !prev)}
-            className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50 whitespace-nowrap dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 whitespace-nowrap dark:border-violet-500/25 dark:bg-[#141024] dark:text-zinc-200 dark:hover:bg-violet-500/15"
           >
             {revealAll ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-            <span>{revealAll ? 'Hide All' : 'Reveal All'}</span>
+            <span>{revealAll ? 'Hide All' : 'Show All'}</span>
           </button>
         }
       />
 
-      <DataTable
-        items={filteredRecords}
-        columns={columns}
-        hasActiveFilters={Boolean(searchQuery) || categoryFilter !== 'all'}
-        onResetFilters={() => {
-          setSearchQuery('');
-          setCategoryFilter('all');
-        }}
-        emptyTitle="No secret codes stored"
-        emptyDescription="Save fictional backup codes, recovery keys, PINs, or license keys here."
-        emptyActionLabel="Add Secret Code"
-        onEmptyAction={openCreateModal}
-        renderMobileCard={(item) => {
-          const revealed = isRevealed(item.id);
-          return (
-            <div className="space-y-3">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => setViewingRecord(item)}
-                    className="font-display text-base font-semibold text-zinc-900 hover:underline text-left dark:text-zinc-100"
-                  >
-                    {item.title}
-                  </button>
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                    {item.category} · {item.service}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => toggleReveal(item.id)}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-zinc-200 text-zinc-600 dark:border-zinc-700 dark:text-zinc-300"
-                >
-                  {revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-              </div>
-
-              <div className="border-y border-zinc-100 py-2 font-mono text-xs dark:border-zinc-800">
-                {revealed ? item.value : maskSecret(item.value, 4)}
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleCopy(item.value, item.title)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-xs font-medium text-zinc-700 dark:border-zinc-700 dark:text-zinc-200"
-                >
-                  <Copy className="h-3.5 w-3.5" />
-                  <span>Copy Code</span>
-                </button>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => openEditModal(item)}
-                    className="h-9 rounded-lg px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeletingRecord(item)}
-                    className="h-9 rounded-lg px-3 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
-                  >
-                    Delete
-                  </button>
-                </div>
-              </div>
-            </div>
-          );
-        }}
-      />
-
-      <RecordModal
-        isOpen={Boolean(viewingRecord)}
-        onClose={() => setViewingRecord(null)}
-        title={viewingRecord?.title ?? 'Secret Code'}
-        subtitle={
-          viewingRecord
-            ? `${viewingRecord.category} · Updated ${formatDate(viewingRecord.updatedAt)}`
-            : undefined
-        }
-        footer={
-          viewingRecord && (
-            <>
+      {filteredRecords.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-3xl border border-zinc-200 bg-white px-6 py-14 text-center dark:border-violet-500/20 dark:bg-[#130F23]">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-zinc-200 bg-zinc-50 text-zinc-500 dark:border-violet-500/25 dark:bg-[#1C1633] dark:text-violet-300">
+            <FolderOpen className="h-5 w-5" />
+          </div>
+          <h3 className="font-display mt-4 text-base font-semibold text-zinc-900 dark:text-zinc-100">
+            {hasFilters ? 'No matching secret codes' : 'No secret codes stored'}
+          </h3>
+          <div className="mt-5">
+            {hasFilters ? (
               <button
                 type="button"
                 onClick={() => {
-                  const target = viewingRecord;
+                  setSearchQuery('');
+                  setCategoryFilter('all');
+                }}
+                className="inline-flex h-10 items-center rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#1A1430] dark:text-zinc-200"
+              >
+                Clear Filters
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={openCreateModal}
+                className="inline-flex h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Add Secret Code</span>
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          {filteredRecords.map((item) => {
+            const revealed = isRevealed(item.id);
+            return (
+              <VaultRecordCard
+                key={item.id}
+                title={item.title}
+                pinned={Boolean(item.pinned)}
+                revealed={revealed}
+                onView={() => setViewingRecord(item)}
+                onTogglePin={() => onTogglePin(item.id, item.title)}
+                onToggleReveal={() => toggleReveal(item.id)}
+                onCopyAll={() => void handleCopyAll(item)}
+                onEdit={() => openEditModal(item)}
+                onDelete={() => setDeletingRecord(item)}
+                onCopyRow={(val, label) => void handleCopy(val, label, item.title)}
+                rows={[
+                  {
+                    key: 'service',
+                    value: item.service || item.category,
+                    copyValue: item.service,
+                    copyLabel: 'Service',
+                  },
+                  {
+                    key: 'category',
+                    value: item.description || item.category,
+                    muted: true,
+                  },
+                  {
+                    key: 'value',
+                    value: revealed ? item.value : maskSecret(item.value, 4),
+                    copyValue: item.value,
+                    copyLabel: 'Secret Value',
+                    mono: true,
+                  },
+                  ...buildCustomCardRows(item.customLines, revealed),
+                ]}
+              />
+            );
+          })}
+        </div>
+      )}
+
+      <RecordModal
+        isOpen={Boolean(activeViewing)}
+        onClose={() => setViewingRecord(null)}
+        title={activeViewing?.title ?? 'Secret Code'}
+        subtitle={activeViewing?.category}
+        footer={
+          activeViewing && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleCopyAll(activeViewing)}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
+              >
+                <Copy className="h-4 w-4" />
+                <span>Copy All</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onTogglePin(activeViewing.id, activeViewing.title)}
+                className={cn(
+                  'inline-flex h-10 items-center gap-1.5 rounded-xl border px-4 text-sm font-medium transition-colors',
+                  activeViewing.pinned
+                    ? 'border-violet-500/40 bg-violet-600/15 text-violet-600 dark:text-violet-300'
+                    : 'border-zinc-200 text-zinc-700 dark:border-violet-500/20 dark:text-zinc-200'
+                )}
+              >
+                <Pin className={cn('h-4 w-4', activeViewing.pinned && 'fill-current')} />
+                <span>{activeViewing.pinned ? 'Pinned' : 'Pin'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = activeViewing;
                   setViewingRecord(null);
                   setDeletingRecord(target);
                 }}
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-red-200 px-4 text-sm font-medium text-red-600 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-red-200 px-4 text-sm font-medium text-red-600 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
               >
                 <Trash2 className="h-4 w-4" />
                 <span>Delete</span>
               </button>
               <button
                 type="button"
-                onClick={() => openEditModal(viewingRecord)}
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+                onClick={() => openEditModal(activeViewing)}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500"
               >
                 <Edit2 className="h-4 w-4" />
-                <span>Edit Code</span>
+                <span>Edit</span>
               </button>
             </>
           )
         }
       >
-        {viewingRecord && (
+        {activeViewing && (
           <div>
-            <DetailRow label="Title" value={viewingRecord.title} />
-            <DetailRow label="Category" value={viewingRecord.category} />
-            <DetailRow label="Service" value={viewingRecord.service} />
+            <DetailRow label="Title" value={activeViewing.title} />
+            <DetailRow label="Category" value={activeViewing.category} />
+            <DetailRow
+              label="Service"
+              value={activeViewing.service}
+              actions={
+                activeViewing.service && (
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(activeViewing.service, 'Service', activeViewing.title)}
+                    className="rounded-lg px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-violet-500/15"
+                  >
+                    Copy
+                  </button>
+                )
+              }
+            />
             <DetailRow
               label="Code Value"
               mono
               value={
-                isRevealed(viewingRecord.id)
-                  ? viewingRecord.value
-                  : maskSecret(viewingRecord.value, 4)
+                isRevealed(activeViewing.id)
+                  ? activeViewing.value
+                  : maskSecret(activeViewing.value, 4)
               }
               actions={
-                <>
-                  <button
-                    type="button"
-                    onClick={() => toggleReveal(viewingRecord.id)}
-                    className="rounded px-2 py-1 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                  >
-                    {isRevealed(viewingRecord.id) ? 'Hide' : 'Show'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(viewingRecord.value, viewingRecord.title)}
-                    className="rounded px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    Copy
-                  </button>
-                </>
+                activeViewing.value && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => toggleReveal(activeViewing.id)}
+                      className="rounded-lg px-2 py-1 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-violet-500/15"
+                    >
+                      {isRevealed(activeViewing.id) ? 'Hide' : 'Show'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(activeViewing.value, 'Code Value', activeViewing.title)}
+                      className="rounded-lg px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-violet-500/15"
+                    >
+                      Copy
+                    </button>
+                  </>
+                )
               }
             />
-            <DetailRow label="Description" value={viewingRecord.description} />
+            <DetailRow label="Description" value={activeViewing.description} />
+            <RecoveryContactsViewRows
+              contacts={activeViewing.recoveryContacts}
+              onCopy={(val, label) => void handleCopy(val, label, activeViewing.title)}
+            />
+            <CustomLinesViewRows
+              lines={activeViewing.customLines}
+              revealed={isRevealed(activeViewing.id)}
+              onCopy={(val, label) => void handleCopy(val, label, activeViewing.title)}
+            />
+            <DetailRow label="Created" mono value={formatDateTime(activeViewing.createdAt)} />
+            <DetailRow label="Last Modified" mono value={formatDateTime(activeViewing.updatedAt)} />
             <div className="pt-3">
               <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
                 Notes
               </span>
-              <p className="mt-1.5 text-sm leading-relaxed text-zinc-800 dark:text-zinc-200">
-                {viewingRecord.notes || 'No notes recorded.'}
+              <p
+                data-selectable="true"
+                className="mt-1.5 text-sm leading-relaxed text-zinc-800 dark:text-zinc-200"
+              >
+                {activeViewing.notes || '—'}
               </p>
             </div>
           </div>
@@ -489,73 +498,65 @@ export function SecretCodesPage({
         isOpen={isFormOpen}
         onClose={() => setIsFormOpen(false)}
         title={editingRecord ? 'Edit Secret Code' : 'Add Secret Code'}
-        subtitle="Store fictional backup codes and recovery strings only."
         footer={
           <>
             <button
               type="button"
               onClick={() => setIsFormOpen(false)}
-              className="inline-flex h-10 items-center rounded-lg border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+              className="inline-flex h-10 items-center rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
             >
               Cancel
             </button>
             <button
               type="submit"
               form="secret-code-form"
-              className="inline-flex h-10 items-center rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+              className="inline-flex h-10 items-center rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500"
             >
-              {editingRecord ? 'Save Changes' : 'Save Code'}
+              {editingRecord ? 'Save Changes' : 'Save'}
             </button>
           </>
         }
       >
         <form id="secret-code-form" onSubmit={handleSubmit} className="space-y-4">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <FieldWrapper label="Title" htmlFor="codeTitle" required error={errors.title}>
+            <FieldWrapper label="Title" htmlFor="codeTitle">
               <input
                 id="codeTitle"
                 type="text"
                 value={form.title}
                 onChange={(e) => setForm({ ...form, title: e.target.value })}
-                placeholder="Primary Email 2FA Backup"
+                placeholder="2FA Backup Code"
                 className={inputBaseClass}
               />
             </FieldWrapper>
 
             <FieldWrapper label="Category" htmlFor="codeCategory">
-              <select
+              <CategorySelectWithCustom
                 id="codeCategory"
+                ariaLabel="Secret Code Category"
                 value={form.category}
-                onChange={(e) =>
-                  setForm({ ...form, category: e.target.value as SecretCodeCategory })
-                }
-                className={inputBaseClass}
-              >
-                {CODE_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
+                presets={CODE_CATEGORIES}
+                onChange={(val) => setForm({ ...form, category: val })}
+              />
             </FieldWrapper>
 
-            <FieldWrapper label="Service / System" htmlFor="codeService" required error={errors.service}>
+            <FieldWrapper label="Service / System" htmlFor="codeService">
               <input
                 id="codeService"
                 type="text"
                 value={form.service}
                 onChange={(e) => setForm({ ...form, service: e.target.value })}
-                placeholder="Example Mail"
+                placeholder="Mail Service"
                 className={inputBaseClass}
               />
             </FieldWrapper>
 
-            <FieldWrapper label="Secret Value" htmlFor="codeValue" required error={errors.value}>
+            <FieldWrapper label="Secret Value" htmlFor="codeValue">
               <SecretInput
                 id="codeValue"
                 value={form.value}
                 onChange={(e) => setForm({ ...form, value: e.target.value })}
-                placeholder="DEMO-CODE-98765"
+                placeholder="CODE-98765"
               />
             </FieldWrapper>
           </div>
@@ -566,10 +567,24 @@ export function SecretCodesPage({
               type="text"
               value={form.description}
               onChange={(e) => setForm({ ...form, description: e.target.value })}
-              placeholder="Single-use fictional emergency code"
+              placeholder="Emergency backup code"
               className={inputBaseClass}
             />
           </FieldWrapper>
+
+          <RecoveryContactsEditor
+            contacts={form.recoveryContacts}
+            onChange={(recoveryContacts) => {
+              setRecoveryError(undefined);
+              setForm({ ...form, recoveryContacts });
+            }}
+            error={recoveryError}
+          />
+
+          <CustomLinesEditor
+            lines={form.customLines}
+            onChange={(customLines) => setForm({ ...form, customLines })}
+          />
 
           <FieldWrapper label="Notes" htmlFor="codeNotes">
             <textarea
@@ -577,7 +592,7 @@ export function SecretCodesPage({
               rows={3}
               value={form.notes}
               onChange={(e) => setForm({ ...form, notes: e.target.value })}
-              placeholder="Optional usage or rotation notes..."
+              placeholder="Notes..."
               className={textareaBaseClass}
             />
           </FieldWrapper>
@@ -594,8 +609,8 @@ export function SecretCodesPage({
           }
         }}
         title="Delete secret code?"
-        description={`This will permanently remove "${deletingRecord?.title}" from LocalStorage.`}
-        confirmLabel="Delete Code"
+        description={`This will permanently remove "${deletingRecord?.title}" from your vault.`}
+        confirmLabel="Delete"
       />
     </div>
   );

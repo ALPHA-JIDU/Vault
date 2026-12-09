@@ -1,5 +1,6 @@
 import React from 'react';
 import { ArrowUpDown, Search, X } from 'lucide-react';
+import { CustomSelect } from './CustomSelect';
 
 export interface FilterOption {
   label: string;
@@ -30,73 +31,61 @@ export function SearchBar({
   onSearchChange,
   searchPlaceholder = 'Search records...',
   filterLabel = 'Category',
-  filterValue,
+  filterValue = 'all',
   filterOptions,
   onFilterChange,
-  sortValue,
+  sortValue = 'newest',
   sortOptions,
   onSortChange,
   rightSlot,
 }: SearchBarProps) {
   return (
-    <div className="flex flex-col gap-3 rounded-xl border border-zinc-200 bg-white p-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between dark:border-zinc-800 dark:bg-zinc-900">
-      <div className="relative flex-1 min-w-[220px]">
-        <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-zinc-400 dark:text-zinc-500" />
+    <div className="flex flex-col gap-3 rounded-2xl border border-zinc-200 bg-white/90 p-3.5 backdrop-blur-sm sm:flex-row sm:flex-wrap sm:items-center sm:justify-between dark:border-violet-500/20 dark:bg-[#130F23]/90">
+      <div className="relative min-w-0 flex-1 sm:min-w-[220px]">
+        <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-zinc-400 dark:text-violet-300/60" />
         <input
           type="text"
           value={searchQuery}
           onChange={(e) => onSearchChange(e.target.value)}
           placeholder={searchPlaceholder}
           aria-label={searchPlaceholder}
-          className="h-10 w-full rounded-lg border border-zinc-200 bg-zinc-50/60 pr-9 pl-10 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:bg-white focus:outline-none dark:border-zinc-700 dark:bg-zinc-950/60 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-zinc-300 dark:focus:bg-zinc-950"
+          className="h-11 w-full rounded-xl border border-zinc-200 bg-zinc-50/70 pr-9 pl-10 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-violet-500 focus:bg-white focus:outline-none dark:border-violet-500/20 dark:bg-[#0D0A19] dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-violet-400"
         />
         {searchQuery && (
           <button
             type="button"
             onClick={() => onSearchChange('')}
             aria-label="Clear search"
-            className="absolute top-1/2 right-2.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-zinc-400 hover:bg-zinc-200 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+            className="absolute top-1/2 right-2.5 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-200 hover:text-zinc-700 dark:hover:bg-violet-500/20 dark:hover:text-zinc-200"
           >
             <X className="h-3.5 w-3.5" />
           </button>
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2.5">
+      <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
         {filterOptions && onFilterChange && (
-          <label className="flex items-center gap-2 text-xs font-medium text-zinc-600 dark:text-zinc-400">
-            <span className="sr-only sm:not-sr-only">{filterLabel}</span>
-            <select
+          <div className="min-w-[125px] flex-1 sm:flex-none">
+            <CustomSelect
               value={filterValue}
-              onChange={(e) => onFilterChange(e.target.value)}
-              aria-label={`Filter by ${filterLabel}`}
-              className="h-10 rounded-lg border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-900 focus:border-zinc-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:focus:border-zinc-300"
-            >
-              {filterOptions.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={filterOptions}
+              onChange={onFilterChange}
+              ariaLabel={`Filter by ${filterLabel}`}
+            />
+          </div>
         )}
 
         {sortOptions && onSortChange && (
-          <label className="flex items-center gap-2 text-xs font-medium text-zinc-600 dark:text-zinc-400">
-            <ArrowUpDown className="h-3.5 w-3.5 text-zinc-400" />
-            <select
+          <div className="flex min-w-[135px] flex-1 items-center gap-2 sm:flex-none">
+            <ArrowUpDown className="hidden h-3.5 w-3.5 shrink-0 text-zinc-400 sm:block dark:text-violet-300/60" />
+            <CustomSelect
               value={sortValue}
-              onChange={(e) => onSortChange(e.target.value)}
-              aria-label="Sort records"
-              className="h-10 rounded-lg border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-900 focus:border-zinc-900 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:focus:border-zinc-300"
-            >
-              {sortOptions.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={sortOptions}
+              onChange={onSortChange}
+              ariaLabel="Sort records"
+              className="w-full"
+            />
+          </div>
         )}
 
         {rightSlot}

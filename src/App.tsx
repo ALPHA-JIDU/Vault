@@ -1,17 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
+import { AnimatePresence, motion } from 'motion/react';
 import { BanksPage } from './app/banks/BanksPage';
+import { CustomCategoryPage } from './app/custom/CustomCategoryPage';
 import { DashboardPage } from './app/dashboard/DashboardPage';
 import { NotesPage } from './app/notes/NotesPage';
 import { PasswordsPage } from './app/passwords/PasswordsPage';
+import { PinnedPage } from './app/pinned/PinnedPage';
+import { SearchPage } from './app/search/SearchPage';
 import { SecretCodesPage } from './app/secret-codes/SecretCodesPage';
 import { SettingsPage } from './app/settings/SettingsPage';
 import { SocialAccountsPage } from './app/social-accounts/SocialAccountsPage';
+import { BottomNav } from './components/BottomNav';
+import { CustomCategoryModal } from './components/CustomCategoryModal';
 import { Header } from './components/Header';
+import { LoadingSpinner } from './components/LoadingSpinner';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { Sidebar } from './components/Sidebar';
 import { ToastContainer } from './components/Toast';
 import { VaultLockScreen } from './components/VaultLockScreen';
+import { consumeTopBackHandler } from './lib/back-stack';
 import { decryptVaultEnvelope, encryptVaultPayload } from './lib/crypto';
+import { resetLockoutState } from './lib/lockout';
 import {
   hasEncryptedVault,
   purgeLegacyLocalStorage,
@@ -25,6 +35,7 @@ import {
   createDemoVaultSnapshot,
   createEmptyVaultSnapshot,
   getStoredTheme,
+  normalizeVaultSnapshot,
   saveStoredTheme,
 } from './lib/storage';
 import type {
@@ -32,6 +43,9 @@ import type {
   AutoLockMinutes,
   BankRecord,
   CollectionKey,
+  CustomCategory,
+  CustomCategoryIcon,
+  CustomRecord,
   NoteRecord,
   PasswordRecord,
   SecretCodeRecord,
@@ -43,8 +57,10 @@ import type {
 } from './lib/types';
 import { generateId } from './lib/utils';
 
-const VALID_ROUTES: VaultRoute[] = [
+const VALID_ROUTES: string[] = [
   'dashboard',
+  'search',
+  'pinned',
   'banks',
   'passwords',
   'social-accounts',
@@ -53,13 +69,17 @@ const VALID_ROUTES: VaultRoute[] = [
   'settings',
 ];
 
+function isValidRoute(segment: string): segment is VaultRoute {
+  return VALID_ROUTES.includes(segment) || segment.startsWith('custom:');
+}
+
 function parseRouteFromLocation(): VaultRoute {
   if (typeof window === 'undefined') return 'dashboard';
-  const hashSegment = window.location.hash.replace(/^#\/?/, '').trim() as VaultRoute;
-  if (VALID_ROUTES.includes(hashSegment)) return hashSegment;
+  const hashSegment = window.location.hash.replace(/^#\/?/, '').trim();
+  if (isValidRoute(hashSegment)) return hashSegment;
 
-  const pathSegment = window.location.pathname.replace(/^\/+/, '').split('/')[0] as VaultRoute;
-  if (VALID_ROUTES.includes(pathSegment)) return pathSegment;
+  const pathSegment = window.location.pathname.replace(/^\/+/, '').split('/')[0];
+  if (isValidRoute(pathSegment)) return pathSegment;
 
   return 'dashboard';
 }
@@ -73,21 +93,25 @@ const ROUTE_PRIMARY_ACTION: Partial<Record<VaultRoute, string>> = {
 };
 
 type BootState = 'loading' | 'setup' | 'locked' | 'unlocked';
+type CategoryRoute = Exclude<VaultRoute, 'dashboard' | 'settings' | 'search' | 'pinned'>;
 
 export default function App() {
   const [bootState, setBootState] = useState<BootState>('loading');
   const [legacySnapshot, setLegacySnapshot] = useState<VaultStateSnapshot | null>(null);
   const [activeRoute, setActiveRoute] = useState<VaultRoute>(() => parseRouteFromLocation());
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const [createCategoryModalOpen, setCreateCategoryModalOpen] = useState(false);
 
   const [vault, setVault] = useState<VaultStateSnapshot | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(() => getStoredTheme());
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [createTriggers, setCreateTriggers] = useState<Record<string, number>>({});
 
-  // Master password kept strictly in memory only while unlocked
+  // Master PIN kept strictly in memory only while unlocked
   const masterPasswordRef = useRef<string | null>(null);
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const routeHistoryRef = useRef<VaultRoute[]>([]);
+  const lastExitAttemptRef = useRef<number>(0);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -141,6 +165,74 @@ export default function App() {
     []
   );
 
+  const navigate = useCallback(
+    (route: VaultRoute) => {
+      setActiveRoute((current) => {
+        if (current !== route) {
+          if (route === 'dashboard') {
+            routeHistoryRef.current = [];
+          } else {
+            routeHistoryRef.current.push(current);
+          }
+        }
+        return route;
+      });
+
+      if (typeof window !== 'undefined') {
+        const targetHash = `#/${route}`;
+        if (window.location.hash !== targetHash) {
+          window.location.hash = targetHash;
+        }
+      }
+    },
+    []
+  );
+
+  const handleBackNavigation = useCallback((): boolean => {
+    // 1. Close topmost open modal, confirm dialog, quick-add sheet, or mobile drawer
+    if (consumeTopBackHandler()) {
+      return true;
+    }
+
+    // 2. If unlocked and not on dashboard, step back in route history
+    if (bootState === 'unlocked' && activeRoute !== 'dashboard') {
+      const previous = routeHistoryRef.current.pop() ?? 'dashboard';
+      setActiveRoute(previous);
+      if (typeof window !== 'undefined') {
+        const targetHash = `#/${previous}`;
+        if (window.location.hash !== targetHash) {
+          window.location.hash = targetHash;
+        }
+      }
+      return true;
+    }
+
+    return false;
+  }, [bootState, activeRoute]);
+
+  // Native Android back gesture / hardware back button interception
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+
+    const listenerPromise = CapacitorApp.addListener('backButton', () => {
+      if (handleBackNavigation()) {
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastExitAttemptRef.current < 2000) {
+        void CapacitorApp.exitApp();
+      } else {
+        lastExitAttemptRef.current = now;
+        notify('info', 'Press back again to exit');
+      }
+    });
+
+    return () => {
+      void listenerPromise.then((handle) => handle.remove());
+    };
+  }, [handleBackNavigation, notify]);
+
   const persistSnapshotEncrypted = useCallback(
     (snapshot: VaultStateSnapshot, passwordOverride?: string): Promise<void> => {
       const password = passwordOverride ?? masterPasswordRef.current;
@@ -162,7 +254,8 @@ export default function App() {
     (reason?: string) => {
       masterPasswordRef.current = null;
       setVault(null);
-      setMobileMenuOpen(false);
+      setQuickAddOpen(false);
+      routeHistoryRef.current = [];
       setBootState('locked');
       if (reason) {
         notify('info', 'Vault locked', reason);
@@ -208,7 +301,7 @@ export default function App() {
     async (password: string, seedDemoData: boolean) => {
       let initialSnapshot: VaultStateSnapshot;
       if (legacySnapshot) {
-        initialSnapshot = {
+        initialSnapshot = normalizeVaultSnapshot({
           ...legacySnapshot,
           activity: [
             buildActivityEntry('imported', 'system', 'Migrated existing records into AES-256 vault'),
@@ -218,7 +311,7 @@ export default function App() {
             theme,
             autoLockMinutes: 5,
           },
-        };
+        });
       } else if (seedDemoData) {
         initialSnapshot = createDemoVaultSnapshot(theme);
       } else {
@@ -231,6 +324,7 @@ export default function App() {
 
       masterPasswordRef.current = password;
       setVault(initialSnapshot);
+      setActiveRoute('dashboard');
       setBootState('unlocked');
       notify(
         'success',
@@ -248,7 +342,7 @@ export default function App() {
         setBootState('setup');
         return;
       }
-      const decrypted = await decryptVaultEnvelope(envelope, password);
+      const decrypted = normalizeVaultSnapshot(await decryptVaultEnvelope(envelope, password));
       const unlockedSnapshot: VaultStateSnapshot = {
         ...decrypted,
         activity: [
@@ -271,13 +365,14 @@ export default function App() {
 
   const handleRestoreFromLockScreen = useCallback(
     async (snapshot: VaultStateSnapshot, password: string) => {
+      const normalized = normalizeVaultSnapshot(snapshot);
       const restored: VaultStateSnapshot = {
-        ...snapshot,
+        ...normalized,
         activity: [
           buildActivityEntry('imported', 'system', 'Restored vault from .vault backup'),
-          ...snapshot.activity,
+          ...normalized.activity,
         ].slice(0, 30),
-        preferences: snapshot.preferences ?? { theme, autoLockMinutes: 5 },
+        preferences: normalized.preferences ?? { theme, autoLockMinutes: 5 },
       };
 
       await persistSnapshotEncrypted(restored, password);
@@ -297,11 +392,12 @@ export default function App() {
 
   const handleWipeVault = useCallback(async () => {
     await wipeEncryptedVault();
+    resetLockoutState();
     masterPasswordRef.current = null;
     setVault(null);
     setLegacySnapshot(null);
     setBootState('setup');
-    notify('info', 'Vault wiped', 'Create a new Master Password to initialize a fresh vault.');
+    notify('info', 'Vault wiped', 'Create a new 6-digit PIN to initialize a fresh vault.');
   }, [notify]);
 
   const mutateVault = useCallback(
@@ -328,18 +424,81 @@ export default function App() {
     [persistSnapshotEncrypted]
   );
 
-  const navigate = useCallback((route: VaultRoute) => {
-    setActiveRoute(route);
-    if (typeof window !== 'undefined') {
-      const targetHash = `#/${route}`;
-      if (window.location.hash !== targetHash) {
-        window.location.hash = targetHash;
-      }
-    }
-  }, []);
+  const handleTogglePin = useCallback(
+    (collection: CollectionKey, id: string, label: string) => {
+      let nextPinnedState = false;
+      setVault((prev) => {
+        if (!prev) return prev;
+        const toggleItem = <T extends { id: string; pinned?: boolean }>(arr: T[]): T[] =>
+          arr.map((item) => {
+            if (item.id !== id) return item;
+            nextPinnedState = !item.pinned;
+            return { ...item, pinned: nextPinnedState };
+          });
+
+        const updated: VaultStateSnapshot = {
+          ...prev,
+          banks: collection === 'banks' ? toggleItem(prev.banks) : prev.banks,
+          passwords: collection === 'passwords' ? toggleItem(prev.passwords) : prev.passwords,
+          socialAccounts:
+            collection === 'socialAccounts'
+              ? toggleItem(prev.socialAccounts)
+              : prev.socialAccounts,
+          secretCodes:
+            collection === 'secretCodes' ? toggleItem(prev.secretCodes) : prev.secretCodes,
+          notes: collection === 'notes' ? toggleItem(prev.notes) : prev.notes,
+          customRecords:
+            collection === 'customRecords'
+              ? toggleItem(prev.customRecords ?? [])
+              : prev.customRecords ?? [],
+        };
+
+        const withActivity: VaultStateSnapshot = {
+          ...updated,
+          activity: [
+            buildActivityEntry(nextPinnedState ? 'pinned' : 'unpinned', collection, label),
+            ...updated.activity,
+          ].slice(0, 30),
+        };
+        void persistSnapshotEncrypted(withActivity);
+        return withActivity;
+      });
+
+      notify('info', nextPinnedState ? 'Pinned to quick access' : 'Unpinned', label);
+    },
+    [persistSnapshotEncrypted, notify]
+  );
+
+  const handleDeleteRecord = useCallback(
+    (collection: CollectionKey, id: string, label: string) => {
+      mutateVault(
+        (prev) => ({
+          ...prev,
+          banks: collection === 'banks' ? prev.banks.filter((b) => b.id !== id) : prev.banks,
+          passwords:
+            collection === 'passwords' ? prev.passwords.filter((p) => p.id !== id) : prev.passwords,
+          socialAccounts:
+            collection === 'socialAccounts'
+              ? prev.socialAccounts.filter((s) => s.id !== id)
+              : prev.socialAccounts,
+          secretCodes:
+            collection === 'secretCodes'
+              ? prev.secretCodes.filter((c) => c.id !== id)
+              : prev.secretCodes,
+          notes: collection === 'notes' ? prev.notes.filter((n) => n.id !== id) : prev.notes,
+          customRecords:
+            collection === 'customRecords'
+              ? (prev.customRecords ?? []).filter((r) => r.id !== id)
+              : prev.customRecords ?? [],
+        }),
+        { action: 'deleted', collection, label }
+      );
+    },
+    [mutateVault]
+  );
 
   const triggerCreateOnRoute = useCallback(
-    (route: Exclude<VaultRoute, 'dashboard' | 'settings'>) => {
+    (route: CategoryRoute) => {
       navigate(route);
       setCreateTriggers((prev) => ({
         ...prev,
@@ -386,7 +545,7 @@ export default function App() {
       const updatedSnapshot: VaultStateSnapshot = {
         ...vault,
         activity: [
-          buildActivityEntry('updated', 'system', 'Rotated Master Password'),
+          buildActivityEntry('updated', 'system', 'Updated Vault PIN'),
           ...vault.activity,
         ].slice(0, 30),
       };
@@ -397,15 +556,70 @@ export default function App() {
     [vault, persistSnapshotEncrypted]
   );
 
+  const handleCreateCustomCategory = useCallback(
+    (name: string, icon: CustomCategoryIcon) => {
+      const now = new Date().toISOString();
+      const newCategory: CustomCategory = {
+        id: generateId('cat'),
+        name,
+        icon,
+        createdAt: now,
+      };
+      mutateVault(
+        (prev) => ({
+          ...prev,
+          customCategories: [...(prev.customCategories ?? []), newCategory],
+        }),
+        { action: 'created', collection: 'customRecords', label: `Category: ${name}` }
+      );
+      setCreateCategoryModalOpen(false);
+      navigate(`custom:${newCategory.id}`);
+      notify('success', 'Category created', `${name} added to your vault.`);
+    },
+    [mutateVault, navigate, notify]
+  );
+
+  const handleRenameCustomCategory = useCallback(
+    (categoryId: string, name: string, icon: CustomCategoryIcon) => {
+      mutateVault(
+        (prev) => ({
+          ...prev,
+          customCategories: (prev.customCategories ?? []).map((c) =>
+            c.id === categoryId ? { ...c, name, icon } : c
+          ),
+        }),
+        { action: 'updated', collection: 'customRecords', label: `Category: ${name}` }
+      );
+    },
+    [mutateVault]
+  );
+
+  const handleDeleteCustomCategory = useCallback(
+    (categoryId: string, name: string) => {
+      mutateVault(
+        (prev) => ({
+          ...prev,
+          customCategories: (prev.customCategories ?? []).filter((c) => c.id !== categoryId),
+          customRecords: (prev.customRecords ?? []).filter((r) => r.categoryId !== categoryId),
+        }),
+        { action: 'deleted', collection: 'customRecords', label: `Category: ${name}` }
+      );
+      navigate('dashboard');
+      notify('info', 'Category deleted', `${name} removed.`);
+    },
+    [mutateVault, navigate, notify]
+  );
+
   const handleImportSnapshot = useCallback(
     async (imported: VaultStateSnapshot, label: string) => {
+      const normalized = normalizeVaultSnapshot(imported);
       const next: VaultStateSnapshot = {
-        ...imported,
+        ...normalized,
         activity: [
           buildActivityEntry('imported', 'system', `Restored ${label}`),
-          ...imported.activity,
+          ...normalized.activity,
         ].slice(0, 30),
-        preferences: imported.preferences ?? {
+        preferences: normalized.preferences ?? {
           theme,
           autoLockMinutes,
         },
@@ -437,8 +651,8 @@ export default function App() {
 
   if (bootState === 'loading') {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-zinc-50 text-sm text-zinc-500 dark:bg-zinc-950 dark:text-zinc-400">
-        Initializing encrypted vault...
+      <div className="vault-ambient-bg flex min-h-screen items-center justify-center">
+        <LoadingSpinner size="lg" label="Initializing encrypted vault..." />
       </div>
     );
   }
@@ -468,277 +682,388 @@ export default function App() {
     );
   }
 
-  const primaryActionLabel = ROUTE_PRIMARY_ACTION[activeRoute];
+  const customCategories = vault.customCategories ?? [];
+  const customRecords = vault.customRecords ?? [];
+  const activeCustomCategory = activeRoute.startsWith('custom:')
+    ? customCategories.find((c) => `custom:${c.id}` === activeRoute) ?? null
+    : null;
+
+  const pinnedCount =
+    vault.banks.filter((b) => b.pinned).length +
+    vault.passwords.filter((p) => p.pinned).length +
+    vault.socialAccounts.filter((s) => s.pinned).length +
+    vault.secretCodes.filter((c) => c.pinned).length +
+    vault.notes.filter((n) => n.pinned).length +
+    customRecords.filter((r) => r.pinned).length;
+
+  const primaryActionLabel = activeCustomCategory
+    ? 'Add Entry'
+    : ROUTE_PRIMARY_ACTION[activeRoute];
   const handleHeaderPrimaryAction =
-    activeRoute !== 'dashboard' && activeRoute !== 'settings'
-      ? () => triggerCreateOnRoute(activeRoute)
+    activeCustomCategory ||
+    activeRoute === 'banks' ||
+    activeRoute === 'passwords' ||
+    activeRoute === 'social-accounts' ||
+    activeRoute === 'secret-codes' ||
+    activeRoute === 'notes'
+      ? () => triggerCreateOnRoute(activeRoute as CategoryRoute)
       : undefined;
 
-  return (
-    <div className="flex min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
-      <Sidebar
-        activeRoute={activeRoute}
-        onNavigate={navigate}
-        onLockVault={() => lockVault('Vault locked manually.')}
-        counts={{
-          banks: vault.banks.length,
-          passwords: vault.passwords.length,
-          socialAccounts: vault.socialAccounts.length,
-          secretCodes: vault.secretCodes.length,
-          notes: vault.notes.length,
-        }}
-        mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
-      />
+  const isHomePage =
+    activeRoute === 'dashboard' ||
+    (activeRoute.startsWith('custom:') && !activeCustomCategory);
 
-      <div className="flex min-w-0 flex-1 flex-col">
+  return (
+    <div className="vault-ambient-bg flex min-h-screen flex-col overflow-x-hidden text-zinc-900 dark:text-zinc-100">
+      {!isHomePage && (
         <Header
           activeRoute={activeRoute}
-          onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onLockVault={() => lockVault('Vault locked manually.')}
+          customTitle={activeCustomCategory?.name}
+          onBack={() => void handleBackNavigation()}
           primaryActionLabel={primaryActionLabel}
           onPrimaryAction={handleHeaderPrimaryAction}
         />
+      )}
 
-        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8">
-          {activeRoute === 'dashboard' && (
-            <DashboardPage
-              vault={vault}
-              onNavigate={navigate}
-              onQuickCreate={triggerCreateOnRoute}
-            />
-          )}
+      <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-5 pb-24 sm:px-6">
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={activeRoute}
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+          >
+            {isHomePage && <DashboardPage vault={vault} onNavigate={navigate} />}
 
-          {activeRoute === 'banks' && (
-            <BanksPage
-              records={vault.banks}
-              onCreate={(record: BankRecord, label: string) =>
-                mutateVault(
-                  (prev) => ({ ...prev, banks: [record, ...prev.banks] }),
-                  { action: 'created', collection: 'banks', label }
-                )
-              }
-              onUpdate={(record: BankRecord, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    banks: prev.banks.map((b) => (b.id === record.id ? record : b)),
-                  }),
-                  { action: 'updated', collection: 'banks', label }
-                )
-              }
-              onDelete={(id: string, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    banks: prev.banks.filter((b) => b.id !== id),
-                  }),
-                  { action: 'deleted', collection: 'banks', label }
-                )
-              }
-              onLogCopy={(label) =>
-                mutateVault((prev) => prev, {
-                  action: 'copied',
-                  collection: 'banks',
-                  label,
-                })
-              }
-              onNotify={notify}
-              openCreateTrigger={createTriggers.banks}
-            />
-          )}
+              {activeRoute === 'search' && (
+                <SearchPage
+                  vault={vault}
+                  onNavigate={navigate}
+                  onTogglePin={handleTogglePin}
+                  onDeleteRecord={handleDeleteRecord}
+                  onLogCopy={(collection, label) =>
+                    mutateVault((prev) => prev, { action: 'copied', collection, label })
+                  }
+                  onNotify={notify}
+                />
+              )}
 
-          {activeRoute === 'passwords' && (
-            <PasswordsPage
-              records={vault.passwords}
-              onCreate={(record: PasswordRecord, label: string) =>
-                mutateVault(
-                  (prev) => ({ ...prev, passwords: [record, ...prev.passwords] }),
-                  { action: 'created', collection: 'passwords', label }
-                )
-              }
-              onUpdate={(record: PasswordRecord, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    passwords: prev.passwords.map((p) => (p.id === record.id ? record : p)),
-                  }),
-                  { action: 'updated', collection: 'passwords', label }
-                )
-              }
-              onDelete={(id: string, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    passwords: prev.passwords.filter((p) => p.id !== id),
-                  }),
-                  { action: 'deleted', collection: 'passwords', label }
-                )
-              }
-              onLogCopy={(label) =>
-                mutateVault((prev) => prev, {
-                  action: 'copied',
-                  collection: 'passwords',
-                  label,
-                })
-              }
-              onNotify={notify}
-              openCreateTrigger={createTriggers.passwords}
-            />
-          )}
+              {activeRoute === 'pinned' && (
+                <PinnedPage
+                  vault={vault}
+                  onNavigate={navigate}
+                  onTogglePin={handleTogglePin}
+                  onDeleteRecord={handleDeleteRecord}
+                  onLogCopy={(collection, label) =>
+                    mutateVault((prev) => prev, { action: 'copied', collection, label })
+                  }
+                  onNotify={notify}
+                />
+              )}
 
-          {activeRoute === 'social-accounts' && (
-            <SocialAccountsPage
-              records={vault.socialAccounts}
-              onCreate={(record: SocialAccountRecord, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    socialAccounts: [record, ...prev.socialAccounts],
-                  }),
-                  { action: 'created', collection: 'socialAccounts', label }
-                )
-              }
-              onUpdate={(record: SocialAccountRecord, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    socialAccounts: prev.socialAccounts.map((s) =>
-                      s.id === record.id ? record : s
-                    ),
-                  }),
-                  { action: 'updated', collection: 'socialAccounts', label }
-                )
-              }
-              onDelete={(id: string, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    socialAccounts: prev.socialAccounts.filter((s) => s.id !== id),
-                  }),
-                  { action: 'deleted', collection: 'socialAccounts', label }
-                )
-              }
-              onLogCopy={(label) =>
-                mutateVault((prev) => prev, {
-                  action: 'copied',
-                  collection: 'socialAccounts',
-                  label,
-                })
-              }
-              onNotify={notify}
-              openCreateTrigger={createTriggers['social-accounts']}
-            />
-          )}
+              {activeRoute === 'banks' && (
+                <BanksPage
+                  records={vault.banks}
+                  onCreate={(record: BankRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({ ...prev, banks: [record, ...prev.banks] }),
+                      { action: 'created', collection: 'banks', label }
+                    )
+                  }
+                  onUpdate={(record: BankRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        banks: prev.banks.map((b) => (b.id === record.id ? record : b)),
+                      }),
+                      { action: 'updated', collection: 'banks', label }
+                    )
+                  }
+                  onDelete={(id: string, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        banks: prev.banks.filter((b) => b.id !== id),
+                      }),
+                      { action: 'deleted', collection: 'banks', label }
+                    )
+                  }
+                  onTogglePin={(id, label) => handleTogglePin('banks', id, label)}
+                  onLogCopy={(label) =>
+                    mutateVault((prev) => prev, {
+                      action: 'copied',
+                      collection: 'banks',
+                      label,
+                    })
+                  }
+                  onNotify={notify}
+                  openCreateTrigger={createTriggers.banks}
+                />
+              )}
 
-          {activeRoute === 'secret-codes' && (
-            <SecretCodesPage
-              records={vault.secretCodes}
-              onCreate={(record: SecretCodeRecord, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    secretCodes: [record, ...prev.secretCodes],
-                  }),
-                  { action: 'created', collection: 'secretCodes', label }
-                )
-              }
-              onUpdate={(record: SecretCodeRecord, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    secretCodes: prev.secretCodes.map((c) =>
-                      c.id === record.id ? record : c
-                    ),
-                  }),
-                  { action: 'updated', collection: 'secretCodes', label }
-                )
-              }
-              onDelete={(id: string, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    secretCodes: prev.secretCodes.filter((c) => c.id !== id),
-                  }),
-                  { action: 'deleted', collection: 'secretCodes', label }
-                )
-              }
-              onLogCopy={(label) =>
-                mutateVault((prev) => prev, {
-                  action: 'copied',
-                  collection: 'secretCodes',
-                  label,
-                })
-              }
-              onNotify={notify}
-              openCreateTrigger={createTriggers['secret-codes']}
-            />
-          )}
+              {activeRoute === 'passwords' && (
+                <PasswordsPage
+                  records={vault.passwords}
+                  onCreate={(record: PasswordRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({ ...prev, passwords: [record, ...prev.passwords] }),
+                      { action: 'created', collection: 'passwords', label }
+                    )
+                  }
+                  onUpdate={(record: PasswordRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        passwords: prev.passwords.map((p) => (p.id === record.id ? record : p)),
+                      }),
+                      { action: 'updated', collection: 'passwords', label }
+                    )
+                  }
+                  onDelete={(id: string, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        passwords: prev.passwords.filter((p) => p.id !== id),
+                      }),
+                      { action: 'deleted', collection: 'passwords', label }
+                    )
+                  }
+                  onTogglePin={(id, label) => handleTogglePin('passwords', id, label)}
+                  onLogCopy={(label) =>
+                    mutateVault((prev) => prev, {
+                      action: 'copied',
+                      collection: 'passwords',
+                      label,
+                    })
+                  }
+                  onNotify={notify}
+                  openCreateTrigger={createTriggers.passwords}
+                />
+              )}
 
-          {activeRoute === 'notes' && (
-            <NotesPage
-              records={vault.notes}
-              onCreate={(record: NoteRecord, label: string) =>
-                mutateVault(
-                  (prev) => ({ ...prev, notes: [record, ...prev.notes] }),
-                  { action: 'created', collection: 'notes', label }
-                )
-              }
-              onUpdate={(record: NoteRecord, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    notes: prev.notes.map((n) => (n.id === record.id ? record : n)),
-                  }),
-                  { action: 'updated', collection: 'notes', label }
-                )
-              }
-              onDelete={(id: string, label: string) =>
-                mutateVault(
-                  (prev) => ({
-                    ...prev,
-                    notes: prev.notes.filter((n) => n.id !== id),
-                  }),
-                  { action: 'deleted', collection: 'notes', label }
-                )
-              }
-              onLogCopy={(label) =>
-                mutateVault((prev) => prev, {
-                  action: 'copied',
-                  collection: 'notes',
-                  label,
-                })
-              }
-              onNotify={notify}
-              openCreateTrigger={createTriggers.notes}
-            />
-          )}
+              {activeRoute === 'social-accounts' && (
+                <SocialAccountsPage
+                  records={vault.socialAccounts}
+                  onCreate={(record: SocialAccountRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        socialAccounts: [record, ...prev.socialAccounts],
+                      }),
+                      { action: 'created', collection: 'socialAccounts', label }
+                    )
+                  }
+                  onUpdate={(record: SocialAccountRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        socialAccounts: prev.socialAccounts.map((s) =>
+                          s.id === record.id ? record : s
+                        ),
+                      }),
+                      { action: 'updated', collection: 'socialAccounts', label }
+                    )
+                  }
+                  onDelete={(id: string, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        socialAccounts: prev.socialAccounts.filter((s) => s.id !== id),
+                      }),
+                      { action: 'deleted', collection: 'socialAccounts', label }
+                    )
+                  }
+                  onTogglePin={(id, label) => handleTogglePin('socialAccounts', id, label)}
+                  onLogCopy={(label) =>
+                    mutateVault((prev) => prev, {
+                      action: 'copied',
+                      collection: 'socialAccounts',
+                      label,
+                    })
+                  }
+                  onNotify={notify}
+                  openCreateTrigger={createTriggers['social-accounts']}
+                />
+              )}
 
-          {activeRoute === 'settings' && (
-            <SettingsPage
-              theme={theme}
-              onThemeChange={handleThemeChange}
-              autoLockMinutes={autoLockMinutes}
-              onAutoLockChange={handleAutoLockChange}
-              vault={vault}
-              onVerifyMasterPassword={handleVerifyMasterPassword}
-              onChangeMasterPassword={handleChangeMasterPassword}
-              onLockVault={() => lockVault('Vault locked manually.')}
-              onExportLogged={(formatLabel) =>
-                mutateVault((prev) => prev, {
-                  action: 'exported',
-                  collection: 'system',
-                  label: formatLabel,
-                })
-              }
-              onImportSnapshot={handleImportSnapshot}
-              onResetDemoData={handleResetDemoData}
-              onClearAllRecords={handleClearAllRecords}
-              onNotify={notify}
-            />
-          )}
+              {activeRoute === 'secret-codes' && (
+                <SecretCodesPage
+                  records={vault.secretCodes}
+                  onCreate={(record: SecretCodeRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        secretCodes: [record, ...prev.secretCodes],
+                      }),
+                      { action: 'created', collection: 'secretCodes', label }
+                    )
+                  }
+                  onUpdate={(record: SecretCodeRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        secretCodes: prev.secretCodes.map((c) =>
+                          c.id === record.id ? record : c
+                        ),
+                      }),
+                      { action: 'updated', collection: 'secretCodes', label }
+                    )
+                  }
+                  onDelete={(id: string, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        secretCodes: prev.secretCodes.filter((c) => c.id !== id),
+                      }),
+                      { action: 'deleted', collection: 'secretCodes', label }
+                    )
+                  }
+                  onTogglePin={(id, label) => handleTogglePin('secretCodes', id, label)}
+                  onLogCopy={(label) =>
+                    mutateVault((prev) => prev, {
+                      action: 'copied',
+                      collection: 'secretCodes',
+                      label,
+                    })
+                  }
+                  onNotify={notify}
+                  openCreateTrigger={createTriggers['secret-codes']}
+                />
+              )}
+
+              {activeRoute === 'notes' && (
+                <NotesPage
+                  records={vault.notes}
+                  onCreate={(record: NoteRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({ ...prev, notes: [record, ...prev.notes] }),
+                      { action: 'created', collection: 'notes', label }
+                    )
+                  }
+                  onUpdate={(record: NoteRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        notes: prev.notes.map((n) => (n.id === record.id ? record : n)),
+                      }),
+                      { action: 'updated', collection: 'notes', label }
+                    )
+                  }
+                  onDelete={(id: string, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        notes: prev.notes.filter((n) => n.id !== id),
+                      }),
+                      { action: 'deleted', collection: 'notes', label }
+                    )
+                  }
+                  onTogglePin={(id, label) => handleTogglePin('notes', id, label)}
+                  onLogCopy={(label) =>
+                    mutateVault((prev) => prev, {
+                      action: 'copied',
+                      collection: 'notes',
+                      label,
+                    })
+                  }
+                  onNotify={notify}
+                  openCreateTrigger={createTriggers.notes}
+                />
+              )}
+
+              {activeCustomCategory && (
+                <CustomCategoryPage
+                  category={activeCustomCategory}
+                  records={customRecords.filter((r) => r.categoryId === activeCustomCategory.id)}
+                  onCreate={(record: CustomRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        customRecords: [record, ...(prev.customRecords ?? [])],
+                      }),
+                      { action: 'created', collection: 'customRecords', label }
+                    )
+                  }
+                  onUpdate={(record: CustomRecord, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        customRecords: (prev.customRecords ?? []).map((r) =>
+                          r.id === record.id ? record : r
+                        ),
+                      }),
+                      { action: 'updated', collection: 'customRecords', label }
+                    )
+                  }
+                  onDelete={(id: string, label: string) =>
+                    mutateVault(
+                      (prev) => ({
+                        ...prev,
+                        customRecords: (prev.customRecords ?? []).filter((r) => r.id !== id),
+                      }),
+                      { action: 'deleted', collection: 'customRecords', label }
+                    )
+                  }
+                  onTogglePin={(id, label) => handleTogglePin('customRecords', id, label)}
+                  onRenameCategory={handleRenameCustomCategory}
+                  onDeleteCategory={handleDeleteCustomCategory}
+                  onLogCopy={(label) =>
+                    mutateVault((prev) => prev, {
+                      action: 'copied',
+                      collection: 'customRecords',
+                      label,
+                    })
+                  }
+                  onNotify={notify}
+                  openCreateTrigger={createTriggers[activeRoute]}
+                />
+              )}
+
+              {activeRoute === 'settings' && (
+                <SettingsPage
+                  theme={theme}
+                  onThemeChange={handleThemeChange}
+                  autoLockMinutes={autoLockMinutes}
+                  onAutoLockChange={handleAutoLockChange}
+                  vault={vault}
+                  onVerifyMasterPassword={handleVerifyMasterPassword}
+                  onChangeMasterPassword={handleChangeMasterPassword}
+                  onLockVault={() => lockVault('Vault locked manually.')}
+                  onExportLogged={(formatLabel) =>
+                    mutateVault((prev) => prev, {
+                      action: 'exported',
+                      collection: 'system',
+                      label: formatLabel,
+                    })
+                  }
+                  onImportSnapshot={handleImportSnapshot}
+                  onResetDemoData={handleResetDemoData}
+                  onClearAllRecords={handleClearAllRecords}
+                  onNotify={notify}
+                />
+              )}
+            </motion.div>
+          </AnimatePresence>
         </main>
-      </div>
+
+      <BottomNav
+        activeRoute={activeRoute}
+        onNavigate={navigate}
+        quickAddOpen={quickAddOpen}
+        onOpenQuickAdd={() => setQuickAddOpen(true)}
+        onCloseQuickAdd={() => setQuickAddOpen(false)}
+        onQuickCreate={triggerCreateOnRoute}
+        onOpenCreateCategory={() => setCreateCategoryModalOpen(true)}
+        customCategories={customCategories}
+        pinnedCount={pinnedCount}
+      />
+
+      <CustomCategoryModal
+        isOpen={createCategoryModalOpen}
+        onClose={() => setCreateCategoryModalOpen(false)}
+        onSave={handleCreateCustomCategory}
+      />
 
       <OfflineIndicator />
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

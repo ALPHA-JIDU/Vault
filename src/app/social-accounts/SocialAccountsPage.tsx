@@ -1,7 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Copy, Edit2, ExternalLink, Eye, EyeOff, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  Copy,
+  Edit2,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  Pin,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
-import { DataTable, type DataTableColumn } from '../../components/DataTable';
 import {
   DetailRow,
   FieldWrapper,
@@ -9,14 +19,33 @@ import {
   SecretInput,
   textareaBaseClass,
 } from '../../components/FormPrimitives';
+import {
+  buildCustomCardRows,
+  CategorySelectWithCustom,
+  CustomLinesEditor,
+  CustomLinesViewRows,
+  RecoveryContactsEditor,
+  RecoveryContactsViewRows,
+  sanitizeCustomLines,
+  sanitizeRecoveryContacts,
+} from '../../components/RecordExtrasEditor';
 import { RecordModal } from '../../components/RecordModal';
 import { SearchBar } from '../../components/SearchBar';
-import type { SocialAccountRecord, SocialPlatform } from '../../lib/types';
+import { VaultRecordCard } from '../../components/VaultRecordCard';
+import type {
+  CustomCardLine,
+  RecoveryContact,
+  SocialAccountRecord,
+  SocialPlatform,
+} from '../../lib/types';
 import {
+  cn,
   copyTextToClipboard,
-  formatDate,
+  formatDateTime,
+  formatSocialRecordForCopy,
   generateDemoPassword,
   generateId,
+  getEffectiveSocialRecoveryContacts,
   isValidEmail,
   isValidUrlInput,
   maskPassword,
@@ -28,6 +57,7 @@ interface SocialAccountsPageProps {
   onCreate: (record: SocialAccountRecord, label: string) => void;
   onUpdate: (record: SocialAccountRecord, label: string) => void;
   onDelete: (id: string, label: string) => void;
+  onTogglePin: (id: string, label: string) => void;
   onLogCopy: (label: string) => void;
   onNotify: (type: 'success' | 'info' | 'error', title: string, description?: string) => void;
   openCreateTrigger?: number;
@@ -51,8 +81,8 @@ interface SocialFormState {
   username: string;
   email: string;
   password: string;
-  recoveryEmail: string;
-  phone: string;
+  recoveryContacts: RecoveryContact[];
+  customLines: CustomCardLine[];
   notes: string;
 }
 
@@ -62,8 +92,8 @@ const EMPTY_FORM: SocialFormState = {
   username: '',
   email: '',
   password: '',
-  recoveryEmail: '',
-  phone: '',
+  recoveryContacts: [],
+  customLines: [],
   notes: '',
 };
 
@@ -72,6 +102,7 @@ export function SocialAccountsPage({
   onCreate,
   onUpdate,
   onDelete,
+  onTogglePin,
   onLogCopy,
   onNotify,
   openCreateTrigger,
@@ -86,7 +117,9 @@ export function SocialAccountsPage({
   const [editingRecord, setEditingRecord] = useState<SocialAccountRecord | null>(null);
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [form, setForm] = useState<SocialFormState>(EMPTY_FORM);
-  const [errors, setErrors] = useState<Partial<Record<keyof SocialFormState, string>>>({});
+  const [errors, setErrors] = useState<Partial<Record<keyof SocialFormState | 'recovery', string>>>(
+    {}
+  );
   const [deletingRecord, setDeletingRecord] = useState<SocialAccountRecord | null>(null);
 
   const openCreateModal = () => {
@@ -110,8 +143,8 @@ export function SocialAccountsPage({
       username: record.username,
       email: record.email,
       password: record.password,
-      recoveryEmail: record.recoveryEmail,
-      phone: record.phone,
+      recoveryContacts: getEffectiveSocialRecoveryContacts(record).map((c) => ({ ...c })),
+      customLines: record.customLines ? record.customLines.map((l) => ({ ...l })) : [],
       notes: record.notes,
     });
     setErrors({});
@@ -138,20 +171,29 @@ export function SocialAccountsPage({
     }
   };
 
+  const handleCopyAll = async (record: SocialAccountRecord) => {
+    const ok = await copyTextToClipboard(formatSocialRecordForCopy(record));
+    if (ok) {
+      onLogCopy(`${record.platform} (All Details)`);
+      onNotify('success', 'All details copied', `${record.platform} copied as formatted text.`);
+    } else {
+      onNotify('error', 'Clipboard unavailable', 'Could not copy details.');
+    }
+  };
+
   const validate = (): boolean => {
-    const nextErrors: Partial<Record<keyof SocialFormState, string>> = {};
-    if (!form.username.trim()) nextErrors.username = 'Username or handle is required.';
-    if (!form.email.trim()) {
-      nextErrors.email = 'Primary email is required.';
-    } else if (!isValidEmail(form.email)) {
+    const nextErrors: Partial<Record<keyof SocialFormState | 'recovery', string>> = {};
+    if (form.email.trim() && !isValidEmail(form.email)) {
       nextErrors.email = 'Enter a valid email address.';
     }
-    if (!form.password.trim()) nextErrors.password = 'Password is required.';
     if (form.profileUrl.trim() && !isValidUrlInput(form.profileUrl)) {
       nextErrors.profileUrl = 'Enter a valid URL.';
     }
-    if (form.recoveryEmail.trim() && !isValidEmail(form.recoveryEmail)) {
-      nextErrors.recoveryEmail = 'Enter a valid recovery email.';
+    const badRecovery = form.recoveryContacts.find(
+      (c) => c.type === 'email' && c.value.trim() && !isValidEmail(c.value)
+    );
+    if (badRecovery) {
+      nextErrors.recovery = `Invalid recovery email: ${badRecovery.value}`;
     }
     setErrors(nextErrors);
     return Object.keys(nextErrors).length === 0;
@@ -165,41 +207,59 @@ export function SocialAccountsPage({
     const normalizedUrl = form.profileUrl.trim()
       ? sanitizeExternalUrl(form.profileUrl) ?? form.profileUrl.trim()
       : '';
+    const resolvedPlatform = form.platform.trim() || 'Other';
+    const cleanContacts = sanitizeRecoveryContacts(form.recoveryContacts);
+    const cleanLines = sanitizeCustomLines(form.customLines);
+    const firstRecoveryEmail = cleanContacts.find((c) => c.type === 'email')?.value ?? '';
+    const firstRecoveryPhone = cleanContacts.find((c) => c.type === 'phone')?.value ?? '';
+    const displayLabel = form.username.trim()
+      ? `${resolvedPlatform} (${form.username.trim()})`
+      : resolvedPlatform;
 
     if (editingRecord) {
       const updated: SocialAccountRecord = {
         ...editingRecord,
-        platform: form.platform,
+        platform: resolvedPlatform,
         profileUrl: normalizedUrl,
         username: form.username.trim(),
         email: form.email.trim(),
         password: form.password.trim(),
-        recoveryEmail: form.recoveryEmail.trim(),
-        phone: form.phone.trim(),
+        recoveryEmail: firstRecoveryEmail,
+        phone: firstRecoveryPhone,
+        recoveryContacts: cleanContacts,
+        customLines: cleanLines,
         notes: form.notes.trim(),
         updatedAt: now,
       };
-      onUpdate(updated, `${updated.platform} (${updated.username})`);
+      onUpdate(updated, displayLabel);
       onNotify('success', 'Social account updated', `${updated.platform} saved.`);
     } else {
       const created: SocialAccountRecord = {
         id: generateId('soc'),
-        platform: form.platform,
+        platform: resolvedPlatform,
         profileUrl: normalizedUrl,
         username: form.username.trim(),
         email: form.email.trim(),
         password: form.password.trim(),
-        recoveryEmail: form.recoveryEmail.trim(),
-        phone: form.phone.trim(),
+        recoveryEmail: firstRecoveryEmail,
+        phone: firstRecoveryPhone,
+        recoveryContacts: cleanContacts,
+        customLines: cleanLines,
         notes: form.notes.trim(),
+        pinned: false,
         createdAt: now,
         updatedAt: now,
       };
-      onCreate(created, `${created.platform} (${created.username})`);
-      onNotify('success', 'Social account added', `${created.platform} stored.`);
+      onCreate(created, displayLabel);
+      onNotify('success', 'Social account added', `${created.platform} saved.`);
     }
     setIsFormOpen(false);
   };
+
+  const availablePlatforms = useMemo(() => {
+    const custom = records.map((r) => r.platform).filter(Boolean);
+    return Array.from(new Set([...SOCIAL_PLATFORMS, ...custom]));
+  }, [records]);
 
   const filteredRecords = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -215,6 +275,8 @@ export function SocialAccountsPage({
           item.phone,
           item.profileUrl,
           item.notes,
+          ...(item.recoveryContacts ?? []).map((c) => `${c.label ?? ''} ${c.value}`),
+          ...(item.customLines ?? []).map((l) => `${l.label} ${l.value}`),
         ]
           .join(' ')
           .toLowerCase()
@@ -227,172 +289,29 @@ export function SocialAccountsPage({
       });
   }, [records, searchQuery, platformFilter, sortBy]);
 
-  const columns: DataTableColumn<SocialAccountRecord>[] = [
-    {
-      key: 'platform',
-      header: 'Platform & Handle',
-      render: (item) => {
-        const safeHref = sanitizeExternalUrl(item.profileUrl);
-        return (
-          <div className="min-w-[170px]">
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setViewingRecord(item)}
-                className="font-medium text-zinc-900 hover:underline text-left dark:text-zinc-100"
-              >
-                {item.platform}
-              </button>
-              {safeHref && (
-                <a
-                  href={safeHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  aria-label={`Open ${item.platform} profile`}
-                  className="rounded p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
-              )}
-            </div>
-            <div className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-              {item.username}
-            </div>
-          </div>
-        );
-      },
-    },
-    {
-      key: 'email',
-      header: 'Email & Recovery',
-      render: (item) => (
-        <div className="space-y-0.5 text-xs">
-          <div className="flex items-center gap-1.5 text-zinc-800 dark:text-zinc-200">
-            <span>{item.email}</span>
-            <button
-              type="button"
-              onClick={() => handleCopy(item.email, 'Email', item.platform)}
-              aria-label="Copy email"
-              className="rounded p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-            >
-              <Copy className="h-3 w-3" />
-            </button>
-          </div>
-          <div className="text-zinc-500 dark:text-zinc-400">
-            Recovery: {item.recoveryEmail || '—'}
-          </div>
-        </div>
-      ),
-    },
-    {
-      key: 'password',
-      header: 'Password',
-      render: (item) => {
-        const revealed = isRevealed(item.id);
-        return (
-          <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums">
-            <span>{revealed ? item.password : maskPassword(item.password)}</span>
-            <button
-              type="button"
-              onClick={() => handleCopy(item.password, 'Password', item.platform)}
-              aria-label="Copy password"
-              className="rounded p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-            >
-              <Copy className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        );
-      },
-    },
-    {
-      key: 'phone',
-      header: 'Phone',
-      render: (item) => (
-        <span className="font-mono text-xs text-zinc-600 tabular-nums dark:text-zinc-400">
-          {item.phone || '—'}
-        </span>
-      ),
-    },
-    {
-      key: 'actions',
-      header: 'Actions',
-      align: 'right',
-      render: (item) => {
-        const revealed = isRevealed(item.id);
-        return (
-          <div className="inline-flex items-center justify-end gap-1">
-            <button
-              type="button"
-              onClick={() => toggleReveal(item.id)}
-              aria-label={revealed ? 'Hide password' : 'Show password'}
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-            >
-              {revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewingRecord(item)}
-              className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
-            >
-              View
-            </button>
-            <button
-              type="button"
-              onClick={() => openEditModal(item)}
-              aria-label={`Edit ${item.platform}`}
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-            >
-              <Edit2 className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setDeletingRecord(item)}
-              aria-label={`Delete ${item.platform}`}
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-red-50 hover:text-red-600 dark:text-zinc-400 dark:hover:bg-red-950/50 dark:hover:text-red-400"
-            >
-              <Trash2 className="h-4 w-4" />
-            </button>
-          </div>
-        );
-      },
-    },
-  ];
+  const activeViewing = viewingRecord
+    ? records.find((r) => r.id === viewingRecord.id) ?? viewingRecord
+    : null;
+
+  const hasFilters = Boolean(searchQuery) || platformFilter !== 'all';
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-        <p className="text-sm text-zinc-600 dark:text-zinc-400">
-          Fictional social media profiles, recovery emails, and phone backups.{' '}
-          <span className="font-mono tabular-nums text-zinc-900 dark:text-zinc-200">
-            {records.length}
-          </span>{' '}
-          {records.length === 1 ? 'account' : 'accounts'} stored.
-        </p>
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 whitespace-nowrap shrink-0 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
-        >
-          <Plus className="h-4 w-4" />
-          <span>Add Social Account</span>
-        </button>
-      </div>
-
+    <div className="space-y-4">
       <SearchBar
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
-        searchPlaceholder="Search platform, handle, email, recovery email, phone..."
+        searchPlaceholder="Search platform, handle, email, phone..."
         filterLabel="Platform"
         filterValue={platformFilter}
         onFilterChange={setPlatformFilter}
         filterOptions={[
           { label: 'All Platforms', value: 'all' },
-          ...SOCIAL_PLATFORMS.map((p) => ({ label: p, value: p })),
+          ...availablePlatforms.map((p) => ({ label: p, value: p })),
         ]}
         sortValue={sortBy}
         onSortChange={setSortBy}
         sortOptions={[
-          { label: 'Recently Updated', value: 'newest' },
+          { label: 'Recently Modified', value: 'newest' },
           { label: 'Platform (A–Z)', value: 'platform-asc' },
           { label: 'Username (A–Z)', value: 'username-asc' },
         ]}
@@ -400,114 +319,143 @@ export function SocialAccountsPage({
           <button
             type="button"
             onClick={() => setRevealAll((prev) => !prev)}
-            className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50 whitespace-nowrap dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 whitespace-nowrap dark:border-violet-500/25 dark:bg-[#141024] dark:text-zinc-200 dark:hover:bg-violet-500/15"
           >
             {revealAll ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-            <span>{revealAll ? 'Hide All' : 'Reveal All'}</span>
+            <span>{revealAll ? 'Hide All' : 'Show All'}</span>
           </button>
         }
       />
 
-      <DataTable
-        items={filteredRecords}
-        columns={columns}
-        hasActiveFilters={Boolean(searchQuery) || platformFilter !== 'all'}
-        onResetFilters={() => {
-          setSearchQuery('');
-          setPlatformFilter('all');
-        }}
-        emptyTitle="No social accounts stored"
-        emptyDescription="Add a fictional social profile to track handles, recovery emails, and linked phone numbers."
-        emptyActionLabel="Add Social Account"
-        onEmptyAction={openCreateModal}
-        renderMobileCard={(item) => {
-          const revealed = isRevealed(item.id);
-          return (
-            <div className="space-y-3">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => setViewingRecord(item)}
-                    className="font-display text-base font-semibold text-zinc-900 hover:underline text-left dark:text-zinc-100"
-                  >
-                    {item.platform}
-                  </button>
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                    {item.username} · {item.email}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => toggleReveal(item.id)}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-zinc-200 text-zinc-600 dark:border-zinc-700 dark:text-zinc-300"
-                >
-                  {revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-              </div>
-
-              <div className="border-y border-zinc-100 py-2 font-mono text-xs dark:border-zinc-800">
-                {revealed ? item.password : maskPassword(item.password)}
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleCopy(item.password, 'Password', item.platform)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-xs font-medium text-zinc-700 dark:border-zinc-700 dark:text-zinc-200"
-                >
-                  <Copy className="h-3.5 w-3.5" />
-                  <span>Copy Password</span>
-                </button>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => openEditModal(item)}
-                    className="h-9 rounded-lg px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeletingRecord(item)}
-                    className="h-9 rounded-lg px-3 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
-                  >
-                    Delete
-                  </button>
-                </div>
-              </div>
-            </div>
-          );
-        }}
-      />
+      {filteredRecords.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-3xl border border-zinc-200 bg-white px-6 py-14 text-center dark:border-violet-500/20 dark:bg-[#130F23]">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-zinc-200 bg-zinc-50 text-zinc-500 dark:border-violet-500/25 dark:bg-[#1C1633] dark:text-violet-300">
+            <FolderOpen className="h-5 w-5" />
+          </div>
+          <h3 className="font-display mt-4 text-base font-semibold text-zinc-900 dark:text-zinc-100">
+            {hasFilters ? 'No matching social accounts' : 'No social accounts stored'}
+          </h3>
+          <div className="mt-5">
+            {hasFilters ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setPlatformFilter('all');
+                }}
+                className="inline-flex h-10 items-center rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#1A1430] dark:text-zinc-200"
+              >
+                Clear Filters
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={openCreateModal}
+                className="inline-flex h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Add Social Account</span>
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          {filteredRecords.map((item) => {
+            const revealed = isRevealed(item.id);
+            return (
+              <VaultRecordCard
+                key={item.id}
+                title={item.platform}
+                pinned={Boolean(item.pinned)}
+                revealed={revealed}
+                onView={() => setViewingRecord(item)}
+                onTogglePin={() =>
+                  onTogglePin(item.id, `${item.platform} (${item.username || item.email})`)
+                }
+                onToggleReveal={() => toggleReveal(item.id)}
+                onCopyAll={() => void handleCopyAll(item)}
+                onEdit={() => openEditModal(item)}
+                onDelete={() => setDeletingRecord(item)}
+                onCopyRow={(val, label) => void handleCopy(val, label, item.platform)}
+                rows={[
+                  {
+                    key: 'username',
+                    value: item.username || '—',
+                    copyValue: item.username,
+                    copyLabel: 'Username',
+                  },
+                  {
+                    key: 'email',
+                    value: item.email || item.phone || '—',
+                    copyValue: item.email || item.phone,
+                    copyLabel: item.email ? 'Email' : 'Phone',
+                    muted: true,
+                  },
+                  {
+                    key: 'password',
+                    value: revealed ? item.password : maskPassword(item.password),
+                    copyValue: item.password,
+                    copyLabel: 'Password',
+                    mono: true,
+                  },
+                  ...buildCustomCardRows(item.customLines, revealed),
+                ]}
+              />
+            );
+          })}
+        </div>
+      )}
 
       <RecordModal
-        isOpen={Boolean(viewingRecord)}
+        isOpen={Boolean(activeViewing)}
         onClose={() => setViewingRecord(null)}
-        title={viewingRecord ? `${viewingRecord.platform} Account` : 'Social Account'}
-        subtitle={
-          viewingRecord
-            ? `${viewingRecord.username} · Updated ${formatDate(viewingRecord.updatedAt)}`
-            : undefined
-        }
+        title={activeViewing ? `${activeViewing.platform}` : 'Social Account'}
+        subtitle={activeViewing?.username || activeViewing?.email || undefined}
         footer={
-          viewingRecord && (
+          activeViewing && (
             <>
-              {sanitizeExternalUrl(viewingRecord.profileUrl) && (
+              <button
+                type="button"
+                onClick={() => void handleCopyAll(activeViewing)}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
+              >
+                <Copy className="h-4 w-4" />
+                <span>Copy All</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onTogglePin(
+                    activeViewing.id,
+                    `${activeViewing.platform} (${activeViewing.username || activeViewing.email})`
+                  )
+                }
+                className={cn(
+                  'inline-flex h-10 items-center gap-1.5 rounded-xl border px-4 text-sm font-medium transition-colors',
+                  activeViewing.pinned
+                    ? 'border-violet-500/40 bg-violet-600/15 text-violet-600 dark:text-violet-300'
+                    : 'border-zinc-200 text-zinc-700 dark:border-violet-500/20 dark:text-zinc-200'
+                )}
+              >
+                <Pin className={cn('h-4 w-4', activeViewing.pinned && 'fill-current')} />
+                <span>{activeViewing.pinned ? 'Pinned' : 'Pin'}</span>
+              </button>
+              {sanitizeExternalUrl(activeViewing.profileUrl) && (
                 <a
-                  href={sanitizeExternalUrl(viewingRecord.profileUrl)!}
+                  href={sanitizeExternalUrl(activeViewing.profileUrl)!}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
                 >
                   <ExternalLink className="h-4 w-4" />
-                  <span>Open Profile</span>
+                  <span>Open</span>
                 </a>
               )}
               <button
                 type="button"
-                onClick={() => openEditModal(viewingRecord)}
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+                onClick={() => openEditModal(activeViewing)}
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500"
               >
                 <Edit2 className="h-4 w-4" />
                 <span>Edit</span>
@@ -516,114 +464,108 @@ export function SocialAccountsPage({
           )
         }
       >
-        {viewingRecord && (
+        {activeViewing && (
           <div>
-            <DetailRow label="Platform" value={viewingRecord.platform} />
-            <DetailRow label="Profile URL" mono value={viewingRecord.profileUrl} />
+            <DetailRow label="Platform" value={activeViewing.platform} />
+            <DetailRow
+              label="Profile URL"
+              mono
+              value={activeViewing.profileUrl}
+              actions={
+                activeViewing.profileUrl && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCopy(activeViewing.profileUrl, 'Profile URL', activeViewing.platform)
+                    }
+                    className="rounded-lg px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-violet-500/15"
+                  >
+                    Copy
+                  </button>
+                )
+              }
+            />
             <DetailRow
               label="Username"
-              value={viewingRecord.username}
+              value={activeViewing.username}
               actions={
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleCopy(viewingRecord.username, 'Username', viewingRecord.platform)
-                  }
-                  className="rounded px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                >
-                  Copy
-                </button>
+                activeViewing.username && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCopy(activeViewing.username, 'Username', activeViewing.platform)
+                    }
+                    className="rounded-lg px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-violet-500/15"
+                  >
+                    Copy
+                  </button>
+                )
               }
             />
             <DetailRow
               label="Email"
-              value={viewingRecord.email}
+              value={activeViewing.email}
               actions={
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleCopy(viewingRecord.email, 'Email', viewingRecord.platform)
-                  }
-                  className="rounded px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                >
-                  Copy
-                </button>
+                activeViewing.email && (
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(activeViewing.email, 'Email', activeViewing.platform)}
+                    className="rounded-lg px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-violet-500/15"
+                  >
+                    Copy
+                  </button>
+                )
               }
             />
             <DetailRow
               label="Password"
               mono
               value={
-                isRevealed(viewingRecord.id)
-                  ? viewingRecord.password
-                  : maskPassword(viewingRecord.password)
+                isRevealed(activeViewing.id)
+                  ? activeViewing.password
+                  : maskPassword(activeViewing.password)
               }
               actions={
-                <>
-                  <button
-                    type="button"
-                    onClick={() => toggleReveal(viewingRecord.id)}
-                    className="rounded px-2 py-1 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                  >
-                    {isRevealed(viewingRecord.id) ? 'Hide' : 'Show'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleCopy(viewingRecord.password, 'Password', viewingRecord.platform)
-                    }
-                    className="rounded px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    Copy
-                  </button>
-                </>
-              }
-            />
-            <DetailRow
-              label="Recovery Email"
-              value={viewingRecord.recoveryEmail}
-              actions={
-                viewingRecord.recoveryEmail && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleCopy(
-                        viewingRecord.recoveryEmail,
-                        'Recovery Email',
-                        viewingRecord.platform
-                      )
-                    }
-                    className="rounded px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    Copy
-                  </button>
+                activeViewing.password && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => toggleReveal(activeViewing.id)}
+                      className="rounded-lg px-2 py-1 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-violet-500/15"
+                    >
+                      {isRevealed(activeViewing.id) ? 'Hide' : 'Show'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopy(activeViewing.password, 'Password', activeViewing.platform)
+                      }
+                      className="rounded-lg px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-violet-500/15"
+                    >
+                      Copy
+                    </button>
+                  </>
                 )
               }
             />
-            <DetailRow
-              label="Phone"
-              mono
-              value={viewingRecord.phone}
-              actions={
-                viewingRecord.phone && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleCopy(viewingRecord.phone, 'Phone', viewingRecord.platform)
-                    }
-                    className="rounded px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    Copy
-                  </button>
-                )
-              }
+            <RecoveryContactsViewRows
+              contacts={getEffectiveSocialRecoveryContacts(activeViewing)}
+              onCopy={(val, label) => void handleCopy(val, label, activeViewing.platform)}
             />
+            <CustomLinesViewRows
+              lines={activeViewing.customLines}
+              revealed={isRevealed(activeViewing.id)}
+              onCopy={(val, label) => void handleCopy(val, label, activeViewing.platform)}
+            />
+            <DetailRow label="Created" mono value={formatDateTime(activeViewing.createdAt)} />
+            <DetailRow label="Last Modified" mono value={formatDateTime(activeViewing.updatedAt)} />
             <div className="pt-3">
-              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                Notes
-              </span>
-              <p className="mt-1.5 text-sm leading-relaxed text-zinc-800 dark:text-zinc-200">
-                {viewingRecord.notes || 'No notes recorded.'}
+              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Notes</span>
+              <p
+                data-selectable="true"
+                className="mt-1.5 text-sm leading-relaxed text-zinc-800 dark:text-zinc-200"
+              >
+                {activeViewing.notes || '—'}
               </p>
             </div>
           </div>
@@ -634,22 +576,21 @@ export function SocialAccountsPage({
         isOpen={isFormOpen}
         onClose={() => setIsFormOpen(false)}
         title={editingRecord ? 'Edit Social Account' : 'Add Social Account'}
-        subtitle="Use fictional demo account information only."
         footer={
           <>
             <button
               type="button"
               onClick={() => setIsFormOpen(false)}
-              className="inline-flex h-10 items-center rounded-lg border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+              className="inline-flex h-10 items-center rounded-xl border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-violet-500/20 dark:bg-[#19142B] dark:text-zinc-200"
             >
               Cancel
             </button>
             <button
               type="submit"
               form="social-record-form"
-              className="inline-flex h-10 items-center rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+              className="inline-flex h-10 items-center rounded-xl bg-violet-600 px-4 text-sm font-medium text-white hover:bg-violet-500"
             >
-              {editingRecord ? 'Save Changes' : 'Create Account'}
+              {editingRecord ? 'Save Changes' : 'Save'}
             </button>
           </>
         }
@@ -657,29 +598,22 @@ export function SocialAccountsPage({
         <form id="social-record-form" onSubmit={handleSubmit} className="space-y-4">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <FieldWrapper label="Platform" htmlFor="socPlatform">
-              <select
+              <CategorySelectWithCustom
                 id="socPlatform"
+                ariaLabel="Social Platform"
                 value={form.platform}
-                onChange={(e) =>
-                  setForm({ ...form, platform: e.target.value as SocialPlatform })
-                }
-                className={inputBaseClass}
-              >
-                {SOCIAL_PLATFORMS.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
+                presets={availablePlatforms}
+                onChange={(val) => setForm({ ...form, platform: val })}
+              />
             </FieldWrapper>
 
-            <FieldWrapper label="Username / Handle" htmlFor="socUsername" required error={errors.username}>
+            <FieldWrapper label="Username / Handle" htmlFor="socUsername" error={errors.username}>
               <input
                 id="socUsername"
                 type="text"
                 value={form.username}
                 onChange={(e) => setForm({ ...form, username: e.target.value })}
-                placeholder="@alexmorgan.demo"
+                placeholder="@username"
                 className={inputBaseClass}
               />
             </FieldWrapper>
@@ -690,67 +624,57 @@ export function SocialAccountsPage({
                 type="text"
                 value={form.profileUrl}
                 onChange={(e) => setForm({ ...form, profileUrl: e.target.value })}
-                placeholder="https://example.test/alex"
+                placeholder="https://example.com/user"
                 className={inputBaseClass}
               />
             </FieldWrapper>
 
-            <FieldWrapper label="Primary Email" htmlFor="socEmail" required error={errors.email}>
+            <FieldWrapper label="Primary Email" htmlFor="socEmail" error={errors.email}>
               <input
                 id="socEmail"
                 type="email"
                 value={form.email}
                 onChange={(e) => setForm({ ...form, email: e.target.value })}
-                placeholder="demo.user@example.test"
+                placeholder="user@example.com"
                 className={inputBaseClass}
               />
             </FieldWrapper>
 
-            <FieldWrapper label="Password" htmlFor="socPassword" required error={errors.password}>
-              <div className="space-y-1.5">
-                <SecretInput
-                  id="socPassword"
-                  value={form.password}
-                  onChange={(e) => setForm({ ...form, password: e.target.value })}
-                  placeholder="DEMO-PASS-12345"
-                />
-                <button
-                  type="button"
-                  onClick={() => setForm({ ...form, password: generateDemoPassword() })}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  <span>Generate demo password</span>
-                </button>
-              </div>
-            </FieldWrapper>
-
-            <FieldWrapper
-              label="Recovery Email"
-              htmlFor="socRecovery"
-              error={errors.recoveryEmail}
-            >
-              <input
-                id="socRecovery"
-                type="email"
-                value={form.recoveryEmail}
-                onChange={(e) => setForm({ ...form, recoveryEmail: e.target.value })}
-                placeholder="demo.recovery@example.test"
-                className={inputBaseClass}
-              />
-            </FieldWrapper>
-
-            <FieldWrapper label="Phone Number" htmlFor="socPhone">
-              <input
-                id="socPhone"
-                type="text"
-                value={form.phone}
-                onChange={(e) => setForm({ ...form, phone: e.target.value })}
-                placeholder="+1 (555) 010-1001"
-                className={inputBaseClass}
-              />
-            </FieldWrapper>
+            <div className="sm:col-span-2">
+              <FieldWrapper label="Password" htmlFor="socPassword" error={errors.password}>
+                <div className="space-y-1.5">
+                  <SecretInput
+                    id="socPassword"
+                    value={form.password}
+                    onChange={(e) => setForm({ ...form, password: e.target.value })}
+                    placeholder="Password"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setForm({ ...form, password: generateDemoPassword() })}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-violet-600 hover:text-violet-500 dark:text-violet-400"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Generate password</span>
+                  </button>
+                </div>
+              </FieldWrapper>
+            </div>
           </div>
+
+          <RecoveryContactsEditor
+            contacts={form.recoveryContacts}
+            onChange={(recoveryContacts) => {
+              setErrors((prev) => ({ ...prev, recovery: undefined }));
+              setForm({ ...form, recoveryContacts });
+            }}
+            error={errors.recovery}
+          />
+
+          <CustomLinesEditor
+            lines={form.customLines}
+            onChange={(customLines) => setForm({ ...form, customLines })}
+          />
 
           <FieldWrapper label="Notes" htmlFor="socNotes">
             <textarea
@@ -758,7 +682,7 @@ export function SocialAccountsPage({
               rows={3}
               value={form.notes}
               onChange={(e) => setForm({ ...form, notes: e.target.value })}
-              placeholder="Optional notes..."
+              placeholder="Notes..."
               className={textareaBaseClass}
             />
           </FieldWrapper>
@@ -772,14 +696,14 @@ export function SocialAccountsPage({
           if (deletingRecord) {
             onDelete(
               deletingRecord.id,
-              `${deletingRecord.platform} (${deletingRecord.username})`
+              `${deletingRecord.platform} (${deletingRecord.username || deletingRecord.email})`
             );
             onNotify('info', 'Social account deleted', `${deletingRecord.platform} removed.`);
           }
         }}
         title="Delete social account?"
-        description={`This will permanently remove "${deletingRecord?.platform} (${deletingRecord?.username})" from LocalStorage.`}
-        confirmLabel="Delete Account"
+        description={`This will permanently remove "${deletingRecord?.platform}" from your vault.`}
+        confirmLabel="Delete"
       />
     </div>
   );

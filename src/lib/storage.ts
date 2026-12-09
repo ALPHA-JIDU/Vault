@@ -17,13 +17,29 @@ import { generateId } from './utils';
 
 const THEME_KEY = 'vault_theme';
 
-export function createDemoVaultSnapshot(theme: ThemeMode = 'light'): VaultStateSnapshot {
+export function normalizeVaultSnapshot(snapshot: VaultStateSnapshot): VaultStateSnapshot {
+  return {
+    ...snapshot,
+    banks: snapshot.banks ?? [],
+    passwords: snapshot.passwords ?? [],
+    socialAccounts: snapshot.socialAccounts ?? [],
+    secretCodes: snapshot.secretCodes ?? [],
+    notes: snapshot.notes ?? [],
+    customCategories: snapshot.customCategories ?? [],
+    customRecords: snapshot.customRecords ?? [],
+    activity: snapshot.activity ?? [],
+  };
+}
+
+export function createDemoVaultSnapshot(theme: ThemeMode = 'dark'): VaultStateSnapshot {
   return {
     banks: createDemoBanks(),
     passwords: createDemoPasswords(),
     socialAccounts: createDemoSocialAccounts(),
     secretCodes: createDemoSecretCodes(),
     notes: createDemoNotes(),
+    customCategories: [],
+    customRecords: [],
     activity: createInitialDemoActivity(),
     preferences: {
       theme,
@@ -32,13 +48,15 @@ export function createDemoVaultSnapshot(theme: ThemeMode = 'light'): VaultStateS
   };
 }
 
-export function createEmptyVaultSnapshot(theme: ThemeMode = 'light'): VaultStateSnapshot {
+export function createEmptyVaultSnapshot(theme: ThemeMode = 'dark'): VaultStateSnapshot {
   return {
     banks: [],
     passwords: [],
     socialAccounts: [],
     secretCodes: [],
     notes: [],
+    customCategories: [],
+    customRecords: [],
     activity: [],
     preferences: {
       theme,
@@ -63,10 +81,11 @@ export function buildActivityEntry(
 
 export function getStoredTheme(): ThemeMode {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return 'light';
-    return window.localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light';
+    if (typeof window === 'undefined' || !window.localStorage) return 'dark';
+    const stored = window.localStorage.getItem(THEME_KEY);
+    return stored === 'light' ? 'light' : 'dark';
   } catch {
-    return 'light';
+    return 'dark';
   }
 }
 

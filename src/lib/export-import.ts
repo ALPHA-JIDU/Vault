@@ -8,6 +8,7 @@ import {
   VaultCryptoError,
 } from './crypto';
 import type { VaultStateSnapshot } from './types';
+import { getEffectiveSocialRecoveryContacts } from './utils';
 
 async function triggerFileDownload(
   content: string,
@@ -72,6 +73,8 @@ export async function exportPlainJsonFile(vault: VaultStateSnapshot): Promise<vo
       socialAccounts: vault.socialAccounts,
       secretCodes: vault.secretCodes,
       notes: vault.notes,
+      customCategories: vault.customCategories ?? [],
+      customRecords: vault.customRecords ?? [],
     },
   };
   await triggerFileDownload(
@@ -84,14 +87,32 @@ export async function exportPlainJsonFile(vault: VaultStateSnapshot): Promise<vo
 export async function exportPlainTxtFile(vault: VaultStateSnapshot): Promise<void> {
   const lines: string[] = [];
   const hr = '------------------------------------------------------------';
+  const customCategories = vault.customCategories ?? [];
+  const customRecords = vault.customRecords ?? [];
 
   lines.push('PERSONAL DIGITAL VAULT - UNENCRYPTED TEXT EXPORT');
   lines.push(`Exported: ${new Date().toLocaleString()}`);
   lines.push(
-    `Totals: ${vault.banks.length} Banks | ${vault.passwords.length} Passwords | ${vault.socialAccounts.length} Social | ${vault.secretCodes.length} Codes | ${vault.notes.length} Notes`
+    `Totals: ${vault.banks.length} Banks | ${vault.passwords.length} Passwords | ${vault.socialAccounts.length} Social | ${vault.secretCodes.length} Codes | ${vault.notes.length} Notes | ${customRecords.length} Custom`
   );
   lines.push('WARNING: This file contains plaintext data. Keep it secure.');
   lines.push('');
+
+  const pushExtras = (
+    recoveryContacts?: Array<{ type: string; label?: string; value: string }>,
+    customLines?: Array<{ label: string; value: string }>
+  ) => {
+    recoveryContacts?.forEach((rc, idx) => {
+      if (!rc.value.trim()) return;
+      const prefix = rc.type === 'email' ? 'Recovery Email' : 'Recovery Phone';
+      const lbl = rc.label?.trim() ? `${prefix} (${rc.label.trim()})` : `${prefix} #${idx + 1}`;
+      lines.push(`${lbl} : ${rc.value}`);
+    });
+    customLines?.forEach((cl, idx) => {
+      if (!cl.value.trim() && !cl.label.trim()) return;
+      lines.push(`${cl.label.trim() || `Custom Line #${idx + 1}`} : ${cl.value}`);
+    });
+  };
 
   lines.push('=== 1. BANK DETAILS ===');
   if (vault.banks.length === 0) {
@@ -107,6 +128,7 @@ export async function exportPlainTxtFile(vault: VaultStateSnapshot): Promise<voi
       lines.push(
         `Card           : ${b.cardNickname || '-'} (${b.cardType}${b.expiry ? `, Exp ${b.expiry}` : ''})`
       );
+      pushExtras(b.recoveryContacts, b.customLines);
       lines.push(`Notes          : ${b.notes || '-'}`);
     });
   }
@@ -123,6 +145,7 @@ export async function exportPlainTxtFile(vault: VaultStateSnapshot): Promise<voi
       lines.push(`Username : ${p.username || '-'}`);
       lines.push(`Email    : ${p.email || '-'}`);
       lines.push(`Password : ${p.password}`);
+      pushExtras(p.recoveryContacts, p.customLines);
       lines.push(`Notes    : ${p.notes || '-'}`);
     });
   }
@@ -138,8 +161,7 @@ export async function exportPlainTxtFile(vault: VaultStateSnapshot): Promise<voi
       lines.push(`Profile URL    : ${s.profileUrl || '-'}`);
       lines.push(`Email          : ${s.email}`);
       lines.push(`Password       : ${s.password}`);
-      lines.push(`Recovery Email : ${s.recoveryEmail || '-'}`);
-      lines.push(`Phone          : ${s.phone || '-'}`);
+      pushExtras(getEffectiveSocialRecoveryContacts(s), s.customLines);
       lines.push(`Notes          : ${s.notes || '-'}`);
     });
   }
@@ -155,6 +177,7 @@ export async function exportPlainTxtFile(vault: VaultStateSnapshot): Promise<voi
       lines.push(`Service     : ${c.service}`);
       lines.push(`Code Value  : ${c.value}`);
       lines.push(`Description : ${c.description || '-'}`);
+      pushExtras(c.recoveryContacts, c.customLines);
       lines.push(`Notes       : ${c.notes || '-'}`);
     });
   }
@@ -169,9 +192,26 @@ export async function exportPlainTxtFile(vault: VaultStateSnapshot): Promise<voi
       lines.push(`[${i + 1}] ${n.title} (${n.category})`);
       lines.push(`Tags    : ${n.tags.join(', ') || '-'}`);
       lines.push(`Updated : ${n.updatedAt}`);
+      pushExtras(undefined, n.customLines);
       lines.push('Content :');
       lines.push(n.description);
     });
+  }
+
+  if (customCategories.length > 0 || customRecords.length > 0) {
+    lines.push('');
+    lines.push('=== 6. CUSTOM CATEGORIES ===');
+    const categoryNameMap = new Map(customCategories.map((c) => [c.id, c.name]));
+    if (customRecords.length === 0) {
+      lines.push('(No custom category records)');
+    } else {
+      customRecords.forEach((r, i) => {
+        lines.push(hr);
+        lines.push(`[${i + 1}] ${r.title} (${categoryNameMap.get(r.categoryId) ?? 'Custom'})`);
+        pushExtras(r.recoveryContacts, r.customLines);
+        lines.push(`Notes : ${r.notes || '-'}`);
+      });
+    }
   }
 
   await triggerFileDownload(
@@ -198,16 +238,30 @@ export async function exportPlainCsvFile(vault: VaultStateSnapshot): Promise<voi
     'Secret_Value',
     'Category_Or_Type',
     'URL',
-    'Recovery_Or_Routing',
-    'Branch_Or_Phone',
+    'Recovery_Contacts',
+    'Branch_Or_Routing',
     'Expiry',
-    'Tags',
+    'Custom_Lines',
     'Notes',
     'Created_At',
     'Updated_At',
   ];
 
   const rows: string[][] = [headers];
+
+  const formatRecoveryCsv = (
+    contacts?: Array<{ type: string; label?: string; value: string }>
+  ) =>
+    (contacts ?? [])
+      .filter((c) => c.value.trim())
+      .map((c) => `${c.type}${c.label ? `(${c.label})` : ''}: ${c.value}`)
+      .join(' | ');
+
+  const formatCustomLinesCsv = (customLines?: Array<{ label: string; value: string }>) =>
+    (customLines ?? [])
+      .filter((l) => l.value.trim() || l.label.trim())
+      .map((l) => `${l.label || 'Line'}: ${l.value}`)
+      .join(' | ');
 
   vault.banks.forEach((b) => {
     rows.push([
@@ -218,10 +272,10 @@ export async function exportPlainCsvFile(vault: VaultStateSnapshot): Promise<voi
       b.accountNumber,
       `${b.accountType} / ${b.cardType}`,
       '',
-      b.routingNumber,
-      b.branch,
+      formatRecoveryCsv(b.recoveryContacts),
+      [b.routingNumber, b.branch].filter(Boolean).join(' / '),
       b.expiry,
-      '',
+      formatCustomLinesCsv(b.customLines),
       b.notes,
       b.createdAt,
       b.updatedAt,
@@ -237,10 +291,10 @@ export async function exportPlainCsvFile(vault: VaultStateSnapshot): Promise<voi
       p.password,
       p.category,
       p.url,
+      formatRecoveryCsv(p.recoveryContacts),
       '',
       '',
-      '',
-      '',
+      formatCustomLinesCsv(p.customLines),
       p.notes,
       p.createdAt,
       p.updatedAt,
@@ -256,10 +310,10 @@ export async function exportPlainCsvFile(vault: VaultStateSnapshot): Promise<voi
       s.password,
       s.platform,
       s.profileUrl,
-      s.recoveryEmail,
-      s.phone,
+      formatRecoveryCsv(getEffectiveSocialRecoveryContacts(s)),
       '',
       '',
+      formatCustomLinesCsv(s.customLines),
       s.notes,
       s.createdAt,
       s.updatedAt,
@@ -275,10 +329,10 @@ export async function exportPlainCsvFile(vault: VaultStateSnapshot): Promise<voi
       c.value,
       c.category,
       '',
+      formatRecoveryCsv(c.recoveryContacts),
       '',
       '',
-      '',
-      '',
+      formatCustomLinesCsv(c.customLines),
       c.notes,
       c.createdAt,
       c.updatedAt,
@@ -290,17 +344,37 @@ export async function exportPlainCsvFile(vault: VaultStateSnapshot): Promise<voi
       'Private Notes',
       n.title,
       n.category,
-      '',
+      n.tags.join('; '),
       '',
       n.category,
       '',
       '',
       '',
       '',
-      n.tags.join('; '),
+      formatCustomLinesCsv(n.customLines),
       n.description,
       n.createdAt,
       n.updatedAt,
+    ]);
+  });
+
+  const catNames = new Map((vault.customCategories ?? []).map((c) => [c.id, c.name]));
+  (vault.customRecords ?? []).forEach((r) => {
+    rows.push([
+      catNames.get(r.categoryId) ?? 'Custom Category',
+      r.title,
+      '',
+      '',
+      '',
+      catNames.get(r.categoryId) ?? 'Custom',
+      '',
+      formatRecoveryCsv(r.recoveryContacts),
+      '',
+      '',
+      formatCustomLinesCsv(r.customLines),
+      r.notes,
+      r.createdAt,
+      r.updatedAt,
     ]);
   });
 

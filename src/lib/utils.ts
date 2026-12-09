@@ -1,4 +1,14 @@
-import type { CollectionKey } from './types';
+import type {
+  BankRecord,
+  CollectionKey,
+  CustomCardLine,
+  CustomRecord,
+  NoteRecord,
+  PasswordRecord,
+  RecoveryContact,
+  SecretCodeRecord,
+  SocialAccountRecord,
+} from './types';
 
 export function cn(...classes: Array<string | false | null | undefined>): string {
   return classes.filter(Boolean).join(' ');
@@ -31,6 +41,7 @@ export function formatDateTime(isoString: string): string {
   return new Intl.DateTimeFormat('en-US', {
     month: 'short',
     day: 'numeric',
+    year: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
   }).format(date);
@@ -132,14 +143,209 @@ export function getCollectionLabel(collection: CollectionKey | 'system'): string
     case 'banks':
       return 'Bank Details';
     case 'passwords':
-      return 'Password Manager';
+      return 'Passwords';
     case 'socialAccounts':
       return 'Social Accounts';
     case 'secretCodes':
       return 'Secret Codes';
     case 'notes':
       return 'Private Notes';
+    case 'customRecords':
+      return 'Custom Category';
     case 'system':
       return 'Vault System';
   }
+}
+
+export function getEffectiveSocialRecoveryContacts(
+  record: Pick<SocialAccountRecord, 'recoveryEmail' | 'phone' | 'recoveryContacts'>
+): RecoveryContact[] {
+  if (record.recoveryContacts && record.recoveryContacts.length > 0) {
+    return record.recoveryContacts.filter((c) => c.value.trim().length > 0);
+  }
+  const derived: RecoveryContact[] = [];
+  if (record.recoveryEmail?.trim()) {
+    derived.push({
+      id: 'legacy-rec-email',
+      type: 'email',
+      label: 'Recovery Email',
+      value: record.recoveryEmail.trim(),
+    });
+  }
+  if (record.phone?.trim()) {
+    derived.push({
+      id: 'legacy-rec-phone',
+      type: 'phone',
+      label: 'Recovery Phone',
+      value: record.phone.trim(),
+    });
+  }
+  return derived;
+}
+
+function appendExtrasToFields(
+  fields: Array<[string, string | undefined | null]>,
+  recoveryContacts?: RecoveryContact[],
+  customLines?: CustomCardLine[]
+): Array<[string, string | undefined | null]> {
+  const result = [...fields];
+  if (recoveryContacts && recoveryContacts.length > 0) {
+    recoveryContacts.forEach((contact, index) => {
+      if (!contact.value.trim()) return;
+      const prefix = contact.type === 'email' ? 'Recovery Email' : 'Recovery Phone';
+      const label = contact.label?.trim()
+        ? `${prefix} (${contact.label.trim()})`
+        : recoveryContacts.length > 1
+          ? `${prefix} #${index + 1}`
+          : prefix;
+      result.push([label, contact.value]);
+    });
+  }
+  if (customLines && customLines.length > 0) {
+    customLines.forEach((line, index) => {
+      if (!line.value.trim() && !line.label.trim()) return;
+      result.push([line.label.trim() || `Custom Line #${index + 1}`, line.value]);
+    });
+  }
+  return result;
+}
+
+function buildFormattedBlock(
+  header: string,
+  fields: Array<[string, string | undefined | null]>,
+  createdAt: string,
+  updatedAt: string
+): string {
+  const lines: string[] = [header];
+  for (const [label, value] of fields) {
+    if (value && value.trim()) {
+      lines.push(`${label}: ${value.trim()}`);
+    }
+  }
+  lines.push(`Created: ${formatDateTime(createdAt)}`);
+  lines.push(`Modified: ${formatDateTime(updatedAt)}`);
+  return lines.join('\n');
+}
+
+export function formatBankRecordForCopy(record: BankRecord): string {
+  return buildFormattedBlock(
+    `[Bank Details] ${record.bankName}`,
+    appendExtrasToFields(
+      [
+        ['Bank Name', record.bankName],
+        ['Account Holder', record.accountHolder],
+        ['Account Type', record.accountType],
+        ['Account Number', record.accountNumber],
+        ['Routing Number', record.routingNumber],
+        ['Branch', record.branch],
+        ['Card Nickname', record.cardNickname],
+        ['Card Type', record.cardType !== 'None' ? record.cardType : ''],
+        ['Expiry', record.expiry],
+        ['Notes', record.notes],
+      ],
+      record.recoveryContacts,
+      record.customLines
+    ),
+    record.createdAt,
+    record.updatedAt
+  );
+}
+
+export function formatPasswordRecordForCopy(record: PasswordRecord): string {
+  return buildFormattedBlock(
+    `[Password] ${record.website}`,
+    appendExtrasToFields(
+      [
+        ['Website', record.website],
+        ['Category', record.category],
+        ['URL', record.url],
+        ['Username', record.username],
+        ['Email', record.email],
+        ['Password', record.password],
+        ['Notes', record.notes],
+      ],
+      record.recoveryContacts,
+      record.customLines
+    ),
+    record.createdAt,
+    record.updatedAt
+  );
+}
+
+export function formatSocialRecordForCopy(record: SocialAccountRecord): string {
+  const contacts = getEffectiveSocialRecoveryContacts(record);
+  return buildFormattedBlock(
+    `[Social Account] ${record.platform}`,
+    appendExtrasToFields(
+      [
+        ['Platform', record.platform],
+        ['Username', record.username],
+        ['Email', record.email],
+        ['Password', record.password],
+        ['Profile URL', record.profileUrl],
+        ['Notes', record.notes],
+      ],
+      contacts,
+      record.customLines
+    ),
+    record.createdAt,
+    record.updatedAt
+  );
+}
+
+export function formatSecretCodeRecordForCopy(record: SecretCodeRecord): string {
+  return buildFormattedBlock(
+    `[Secret Code] ${record.title}`,
+    appendExtrasToFields(
+      [
+        ['Title', record.title],
+        ['Category', record.category],
+        ['Service', record.service],
+        ['Secret Value', record.value],
+        ['Description', record.description],
+        ['Notes', record.notes],
+      ],
+      record.recoveryContacts,
+      record.customLines
+    ),
+    record.createdAt,
+    record.updatedAt
+  );
+}
+
+export function formatNoteRecordForCopy(record: NoteRecord): string {
+  return buildFormattedBlock(
+    `[Private Note] ${record.title}`,
+    appendExtrasToFields(
+      [
+        ['Title', record.title],
+        ['Category', record.category],
+        ['Tags', record.tags.join(', ')],
+        ['Content', record.description],
+      ],
+      undefined,
+      record.customLines
+    ),
+    record.createdAt,
+    record.updatedAt
+  );
+}
+
+export function formatCustomRecordForCopy(
+  record: CustomRecord,
+  categoryName = 'Custom Category'
+): string {
+  return buildFormattedBlock(
+    `[${categoryName}] ${record.title}`,
+    appendExtrasToFields(
+      [
+        ['Title', record.title],
+        ['Notes', record.notes],
+      ],
+      record.recoveryContacts,
+      record.customLines
+    ),
+    record.createdAt,
+    record.updatedAt
+  );
 }
